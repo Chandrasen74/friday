@@ -136,18 +136,18 @@ class EndpointSecurityTest {
     }
 
     @Test
-    fun remoteRequestPolicy_rejectRedirectsRejects3xxAndBoundsLocation() {
-        val location = "https://redirect.example/" + "L".repeat(250)
+    fun remoteRequestPolicy_rejectRedirectsDoesNotExposeLocation() {
+        val location = "https://redirect.example/FRIDAY_LOCATION_SENTINEL"
         val error = assertThrows(IllegalStateException::class.java) {
             RemoteRequestPolicy.rejectRedirects(307, location)
         }
         val message = error.message.orEmpty()
 
         assertTrue(message.contains("API 307"))
+        assertTrue(message.contains("redirect responses are not followed"))
         assertTrue(message.contains("Automatic redirects are disabled"))
         assertTrue(message.contains("configure the final endpoint URL directly"))
-        assertTrue(message.contains(location.take(200)))
-        assertFalse(message.contains(location.take(201)))
+        assertFalse(message.contains("FRIDAY_LOCATION_SENTINEL"))
 
         RemoteRequestPolicy.rejectRedirects(200, null)
     }

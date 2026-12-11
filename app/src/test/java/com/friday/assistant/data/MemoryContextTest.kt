@@ -2,6 +2,7 @@ package com.friday.assistant.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -115,5 +116,38 @@ class MemoryContextTest {
         )
 
         assertEquals(listOf("approved fact"), MemoryContext.approvedContents(memories))
+    }
+
+    @Test
+    fun forSession_returnsApprovedMemoriesOnlyForNormalSessions() {
+        val memories = listOf(
+            MemoryItem(content = "approved synthetic fact", approved = true),
+            MemoryItem(content = "pending synthetic fact", approved = false)
+        )
+        val normal = ChatSession(id = "normal", title = "Normal")
+        val incognito = ChatSession(id = "private", title = "Private", incognito = true)
+
+        assertEquals(
+            listOf("approved synthetic fact"),
+            MemoryContext.forSession(normal, useMemories = true, memories = memories)
+        )
+        assertTrue(
+            MemoryContext.forSession(incognito, useMemories = true, memories = memories).isEmpty()
+        )
+        assertTrue(
+            MemoryContext.forSession(normal, useMemories = false, memories = memories).isEmpty()
+        )
+    }
+
+    @Test
+    fun incognitoSessionDisablesMemoryExtraction() {
+        val incognito = ChatSession(id = "private", title = "Private", incognito = true)
+        val normal = ChatSession(id = "normal", title = "Normal")
+
+        assertEquals(
+            "Memory extraction is disabled in incognito chats.",
+            MemoryContext.extractionDisabledMessage(incognito)
+        )
+        assertNull(MemoryContext.extractionDisabledMessage(normal))
     }
 }

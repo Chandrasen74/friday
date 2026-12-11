@@ -6,6 +6,7 @@ import com.friday.assistant.data.ApiEndpointConfig
 import com.friday.assistant.data.ChatMessage
 import com.friday.assistant.data.ChatRole
 import com.friday.assistant.data.MemoryContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -57,41 +58,55 @@ class ApiInferenceService(private val appContext: Context) {
     ): String = withContext(Dispatchers.IO) {
         val endpoint = resolveEndpoint(config.baseUrl)
         RemoteRequestPolicy.validate(config, endpoint)
-        Log.i("FRIDAY", "API: POST $endpoint model=${config.model.ifBlank { "(default)" }} history=${history.size}")
+        val safeEndpoint = RemoteErrorPolicy.redactUrl(endpoint)
+        Log.i("FRIDAY", "API: POST $safeEndpoint model=${config.model.ifBlank { "(default)" }} history=${history.size}")
         val apiStart = System.currentTimeMillis()
-        val url = URL(endpoint)
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            setInstanceFollowRedirects(false)
-            connectTimeout = 20000
-            readTimeout = 120000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Accept", "application/json")
-            if (config.apiKey.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${config.apiKey.trim()}")
-                setRequestProperty("x-api-key", config.apiKey.trim())
-            }
-        }
+        var conn: HttpURLConnection? = null
         try {
+            val url = URL(endpoint)
+            val connection = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setInstanceFollowRedirects(false)
+                connectTimeout = 20000
+                readTimeout = 120000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+                if (config.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${config.apiKey.trim()}")
+                    setRequestProperty("x-api-key", config.apiKey.trim())
+                }
+            }
+            conn = connection
             val body = buildRequestBody(endpoint, prompt, history, config, systemPrompt, memories)
-            conn.outputStream.use { os ->
+            connection.outputStream.use { os ->
                 os.write(body.toString().toByteArray(Charsets.UTF_8))
             }
 
-            val code = conn.responseCode
-            RemoteRequestPolicy.rejectRedirects(code, conn.getHeaderField("Location"))
-            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-            val text = ResponseParser.readBounded(stream)
-            if (code !in 200..299) {
-                Log.w("FRIDAY", "API: HTTP $code error=${extractError(text).take(200)}")
-                error("API $code: ${extractError(text)}")
+            val code = connection.responseCode
+            RemoteRequestPolicy.rejectRedirects(code, connection.getHeaderField("Location"))
+            val stream = if (code in 200..299) connection.inputStream else (connection.errorStream ?: connection.inputStream)
+            val text = if (code in 200..299) {
+                ResponseParser.readBounded(stream)
+            } else {
+                runCatching { ResponseParser.readBounded(stream) }.getOrDefault("")
             }
-            val reply = parseResponse(text)
+            if (code !in 200..299) {
+                val failureMessage = RemoteErrorPolicy.httpFailureMessage(code, text)
+                Log.w("FRIDAY", "API: HTTP $code")
+                throw SanitizedRemoteException(failureMessage)
+            }
+            val reply = parseSuccessfulResponse(text)
             Log.i("FRIDAY", "API: HTTP $code reply ${reply.length} chars in ${System.currentTimeMillis() - apiStart} ms")
             reply
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SanitizedRemoteException) {
+            throw e
+        } catch (_: Exception) {
+            throw SanitizedRemoteException(RemoteErrorPolicy.requestFailureMessage())
         } finally {
-            conn.disconnect()
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -181,7 +196,14 @@ class ApiInferenceService(private val appContext: Context) {
         append("User: ").append(prompt.trim()).append("\nAssistant:")
     }
 
-    private fun parseResponse(text: String): String = ResponseParser.parse(text)
-
-    private fun extractError(text: String): String = ResponseParser.extractError(text)
+    companion object {
+        internal fun parseSuccessfulResponse(responseBody: String): String {
+            return try {
+                RemoteErrorPolicy.requireSuccessfulResponse(responseBody)
+                ResponseParser.parseStrict(responseBody)
+            } catch (_: Exception) {
+                throw SanitizedRemoteException(RemoteErrorPolicy.responseParseFailureMessage(responseBody))
+            }
+        }
+    }
 }

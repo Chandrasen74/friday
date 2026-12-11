@@ -73,11 +73,11 @@ object RemoteRequestPolicy {
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun rejectRedirects(code: Int, location: String?) {
         if (code !in 300..399) return
-        val target = location?.take(200).orEmpty()
-        throw IllegalStateException(
-            "API $code: the endpoint redirected to '$target'. Automatic redirects are disabled; configure the final endpoint URL directly."
+        throw SanitizedRemoteException(
+            "API $code: redirect responses are not followed. Automatic redirects are disabled; configure the final endpoint URL directly."
         )
     }
 }

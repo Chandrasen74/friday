@@ -5,11 +5,16 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
-class ChatStore(context: Context) {
-    private val file = File(context.filesDir, "friday_chats.json")
-    private val legacyCacheFile = File(context.cacheDir, "friday_chats.json")
+class ChatStore(filesDir: File, cacheDir: File) {
+    private val file = File(filesDir, "friday_chats.json")
+    private val legacyCacheFile = File(cacheDir, "friday_chats.json")
+    private val tmpFile = File(filesDir, "friday_chats.json.tmp")
     private val lock = Any()
+
+    constructor(context: Context) : this(context.filesDir, context.cacheDir)
 
     fun load(): Pair<List<ChatSession>, String?> {
         val source = synchronized(lock) {
@@ -27,7 +32,7 @@ class ChatStore(context: Context) {
             }
             parsed
         } catch (e: Exception) {
-            Log.w("FRIDAY", "STORE: failed to load chats: ${e.message}")
+            Log.w("FRIDAY", "STORE: failed to load chats: ${e.javaClass.simpleName}")
             emptyList<ChatSession>() to null
         }
     }
@@ -35,22 +40,24 @@ class ChatStore(context: Context) {
     fun save(sessions: List<ChatSession>, activeSessionId: String): Boolean = synchronized(lock) {
         try {
             val obj = toJson(sessions, activeSessionId)
-            val tmp = File(file.parentFile ?: return false, "friday_chats.json.tmp")
-            tmp.writeText(obj.toString())
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                file.writeText(obj.toString())
-                tmp.delete()
-            }
-            true
+            tmpFile.writeText(obj.toString())
+            replaceAtomically(tmpFile, file)
         } catch (e: Exception) {
-            Log.w("FRIDAY", "STORE: failed to save chats: ${e.message}")
+            Log.w("FRIDAY", "STORE: failed to save chats: ${e.javaClass.simpleName}")
+            runCatching { tmpFile.delete() }
             false
         }
     }
 
     fun exportJson(): String = synchronized(lock) {
-        runCatching { if (file.exists()) file.readText() else toJson(emptyList(), "").toString() }.getOrDefault("")
+        runCatching {
+            if (file.exists()) {
+                val (sessions, activeId) = parseSessionsJson(file.readText())
+                toJson(sessions, activeId.orEmpty()).toString()
+            } else {
+                toJson(emptyList(), "").toString()
+            }
+        }.getOrDefault("{\"sessions\":[]}")
     }
 
     fun exportJson(sessions: List<ChatSession>, activeSessionId: String): String = runCatching {
@@ -62,21 +69,47 @@ class ChatStore(context: Context) {
             if (json.length > 5_000_000) return emptyList<ChatSession>() to null
             parseSessionsJson(json)
         } catch (e: Exception) {
-            Log.w("FRIDAY", "STORE: failed to parse import: ${e.message}")
+            Log.w("FRIDAY", "STORE: failed to parse import: ${e.javaClass.simpleName}")
             emptyList<ChatSession>() to null
         }
     }
 
-    fun clear() {
-        synchronized(lock) {
-            runCatching { if (file.exists()) file.delete() }
-            runCatching { if (legacyCacheFile.exists()) legacyCacheFile.delete() }
+    fun clear(): Boolean = synchronized(lock) {
+        var deletionFailed = false
+        listOf(file, legacyCacheFile, tmpFile).forEach { target ->
+            try {
+                if (target.exists() && !target.delete()) {
+                    deletionFailed = true
+                }
+            } catch (_: Exception) {
+                deletionFailed = true
+            }
         }
+        val fileAbsent = try {
+            !file.exists()
+        } catch (_: Exception) {
+            deletionFailed = true
+            false
+        }
+        val legacyCacheAbsent = try {
+            !legacyCacheFile.exists()
+        } catch (_: Exception) {
+            deletionFailed = true
+            false
+        }
+        val tmpAbsent = try {
+            !tmpFile.exists()
+        } catch (_: Exception) {
+            deletionFailed = true
+            false
+        }
+        !deletionFailed && fileAbsent && legacyCacheAbsent && tmpAbsent
     }
 
     private fun toJson(sessions: List<ChatSession>, activeSessionId: String): JSONObject {
+        val normalSessions = sessions.filterNot { it.incognito }
         val arr = JSONArray()
-        sessions.forEach { s ->
+        normalSessions.forEach { s ->
             val msgs = JSONArray()
             s.messages.forEach { m ->
                 msgs.put(
@@ -97,8 +130,13 @@ class ChatStore(context: Context) {
                     .put("messages", msgs)
             )
         }
+        val resolvedActiveId = normalSessions
+            .firstOrNull { it.id == activeSessionId }
+            ?.id
+            ?: normalSessions.firstOrNull()?.id
+            .orEmpty()
         return JSONObject()
-            .put("activeSessionId", activeSessionId)
+            .put("activeSessionId", resolvedActiveId)
             .put("sessions", arr)
     }
 
@@ -109,6 +147,7 @@ class ChatStore(context: Context) {
         val sessions = mutableListOf<ChatSession>()
         for (i in 0 until arr.length()) {
             val s = arr.optJSONObject(i) ?: continue
+            if (s.has("incognito") && s.opt("incognito") != false) continue
             val msgsArr = s.optJSONArray("messages") ?: JSONArray()
             val messages = mutableListOf<ChatMessage>()
             for (j in 0 until msgsArr.length()) {
@@ -135,11 +174,36 @@ class ChatStore(context: Context) {
                     title = s.optString("title", "New session").trim().ifBlank { "New session" }.take(120),
                     messages = messages,
                     createdAt = createdAt,
-                    updatedAt = updatedAt
+                    updatedAt = updatedAt,
+                    incognito = false
                 )
             )
         }
         val resolvedActive = sessions.firstOrNull { it.id == activeId }?.id ?: sessions.firstOrNull()?.id
         return sessions to resolvedActive
+    }
+
+    private fun replaceAtomically(tmp: File, target: File): Boolean {
+        return try {
+            Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+            true
+        } catch (_: Exception) {
+            replaceWithFallback(tmp, target)
+        }
+    }
+
+    private fun replaceWithFallback(tmp: File, target: File): Boolean {
+        return try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            true
+        } catch (_: Exception) {
+            runCatching { tmp.delete() }
+            false
+        }
     }
 }
