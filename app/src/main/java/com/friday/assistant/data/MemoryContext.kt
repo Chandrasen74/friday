@@ -26,6 +26,18 @@ object MemoryContext {
     fun approvedContents(memories: List<MemoryItem>): List<String> =
         memories.filter { it.approved }.map { it.content }
 
+    fun forSession(
+        session: ChatSession,
+        useMemories: Boolean,
+        memories: List<MemoryItem>
+    ): List<String> {
+        if (session.incognito || !useMemories) return emptyList()
+        return approvedContents(memories)
+    }
+
+    fun extractionDisabledMessage(session: ChatSession): String? =
+        if (session.incognito) "Memory extraction is disabled in incognito chats." else null
+
     private fun sanitize(value: String): String = value
         .replace('\r', ' ')
         .replace('\n', ' ')

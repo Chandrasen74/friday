@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -76,11 +77,14 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
@@ -91,6 +95,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -147,7 +152,11 @@ import com.friday.assistant.data.ApiEndpointConfig
 import com.friday.assistant.data.ChatMessage
 import com.friday.assistant.data.ChatRole
 import com.friday.assistant.data.ChatSession
+import com.friday.assistant.data.ChatTemplate
+import com.friday.assistant.data.ConversationMatchField
+import com.friday.assistant.data.ConversationSearchResult
 import com.friday.assistant.data.InferenceMode
+import com.friday.assistant.data.IncognitoPolicy
 import com.friday.assistant.data.MemoryItem
 import com.friday.assistant.data.ModelStatus
 import com.friday.assistant.ui.theme.FridayDisplayFont
@@ -326,15 +335,36 @@ fun FridayApp(viewModel: ChatViewModel) {
                                         viewModel.newSession()
                                         scope.launch { drawerState.close() }
                                     },
+                                    onNewIncognitoSession = {
+                                        state.activeSession
+                                            ?.takeIf { it.incognito }
+                                            ?.messages
+                                            ?.forEach { telemetryCache.remove(it.id) }
+                                        viewModel.newIncognitoSession()
+                                        scope.launch { drawerState.close() }
+                                    },
                                     onSelectSession = {
                                         viewModel.selectSession(it)
                                         scope.launch { drawerState.close() }
                                     },
-                                    onDeleteSession = { viewModel.deleteSession(it) },
+                                    onDeleteSession = { id ->
+                                        state.sessions
+                                            .firstOrNull { it.id == id }
+                                            ?.takeIf { it.incognito }
+                                            ?.messages
+                                            ?.forEach { telemetryCache.remove(it.id) }
+                                        viewModel.deleteSession(id)
+                                    },
+                                    onOpenTemplates = {
+                                        viewModel.openTemplates(true)
+                                        scope.launch { drawerState.close() }
+                                    },
                                     onOpenSettings = {
                                         viewModel.toggleSettings(true)
                                         scope.launch { drawerState.close() }
-                                    }
+                                    },
+                                    onSessionSearchChange = viewModel::setSessionSearchQuery,
+                                    onClearSessionSearch = viewModel::clearSessionSearch
                                 )
                             }
                         }
@@ -356,7 +386,20 @@ fun FridayApp(viewModel: ChatViewModel) {
                                 onMic = { launchSpeechInput() },
                                 onSpeakMessage = viewModel::speakMessage,
                                 onLogoPositioned = { topBarLogoCenter = it },
-                                onOpenSettings = { viewModel.toggleSettings(true) }
+                                onOpenSettings = { viewModel.toggleSettings(true) },
+                                onDiscardIncognito = viewModel::discardIncognitoSession,
+                                onApplyTemplate = viewModel::applyTemplate,
+                                onTemplateSearchChange = viewModel::setTemplateSearchQuery,
+                                onCloseTemplates = { viewModel.openTemplates(false) },
+                                onEditTemplate = viewModel::setEditingTemplate,
+                                onNewTemplate = viewModel::openNewTemplateEditor,
+                                onCreateTemplate = { title, body, description ->
+                                    viewModel.createTemplate(title, body, description)
+                                },
+                                onUpdateTemplate = { id, title, body, description ->
+                                    viewModel.updateTemplate(id, title, body, description)
+                                },
+                                onDeleteTemplate = viewModel::deleteTemplate
                             )
                         }
                     }
@@ -457,9 +500,13 @@ private fun DrawerDepthBox(
 private fun DrawerContent(
     state: ChatUiState,
     onNewSession: () -> Unit,
+    onNewIncognitoSession: () -> Unit,
     onSelectSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenTemplates: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onSessionSearchChange: (String) -> Unit,
+    onClearSessionSearch: () -> Unit
 ) {
     var sessionPendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
     val pending = sessionPendingDelete?.let { id -> state.sessions.firstOrNull { it.id == id } }
@@ -516,7 +563,25 @@ private fun DrawerContent(
 
         Spacer(Modifier.height(8.dp))
         StatusPill(status = state.modelStatus)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onNewIncognitoSession() }
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                Icons.Default.VisibilityOff,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Text("New incognito chat", color = MaterialTheme.colorScheme.onSurface)
+        }
+        Spacer(Modifier.height(8.dp))
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Spacer(Modifier.height(8.dp))
 
@@ -526,20 +591,68 @@ private fun DrawerContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
         )
+        OutlinedTextField(
+            value = state.sessionSearchQuery,
+            onValueChange = onSessionSearchChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text("Search chats") },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            trailingIcon = {
+                if (state.sessionSearchQuery.isNotEmpty()) {
+                    IconButton(onClick = onClearSessionSearch) {
+                        Icon(Icons.Default.Close, contentDescription = "Clear search")
+                    }
+                }
+            }
+        )
+        Spacer(Modifier.height(8.dp))
+
+        val visibleSessions = if (state.sessionSearchQuery.isBlank()) {
+            state.sessions
+        } else {
+            state.sessionSearchResults.mapNotNull { result ->
+                state.sessions.firstOrNull { it.id == result.sessionId }
+            }
+        }
+        val searchResults = state.sessionSearchResults.associateBy { it.sessionId }
 
         LazyColumn(modifier = Modifier.weight(1f)) {
-            items(state.sessions, key = { it.id }) { session ->
+            items(visibleSessions, key = { it.id }) { session ->
                 SessionRow(
                     session = session,
                     selected = session.id == state.activeSessionId,
+                    searchResult = if (state.sessionSearchQuery.isBlank()) null else searchResults[session.id],
                     onSelect = { onSelectSession(session.id) },
                     onDelete = { sessionPendingDelete = session.id }
                 )
             }
+            if (state.sessionSearchQuery.isNotBlank() && visibleSessions.isEmpty()) {
+                item {
+                    Text(
+                        text = "No matching chats",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onOpenTemplates() }
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(10.dp))
+            Text("Chat templates", color = MaterialTheme.colorScheme.onSurface)
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -559,6 +672,7 @@ private fun DrawerContent(
 private fun SessionRow(
     session: ChatSession,
     selected: Boolean,
+    searchResult: ConversationSearchResult?,
     onSelect: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -588,8 +702,17 @@ private fun SessionRow(
                 color = MaterialTheme.colorScheme.onSurface,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal)
             )
+            val detailText = when {
+                searchResult != null && searchResult.matchedField == ConversationMatchField.MESSAGE ->
+                    "${searchResult.matchCount} matches: ${searchResult.snippet}"
+                searchResult != null -> "${searchResult.matchCount} matches"
+                session.incognito -> "Incognito, not saved"
+                else -> "${session.messages.size} messages"
+            }
             Text(
-                text = "${session.messages.size} messages",
+                text = detailText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -645,7 +768,16 @@ private fun ChatScreen(
     onMic: () -> Unit,
     onSpeakMessage: (String) -> Unit,
     onLogoPositioned: (IntOffset) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onDiscardIncognito: (String) -> Unit,
+    onApplyTemplate: (String, Boolean) -> Boolean,
+    onTemplateSearchChange: (String) -> Unit,
+    onCloseTemplates: () -> Unit,
+    onEditTemplate: (String?) -> Unit,
+    onNewTemplate: () -> Unit,
+    onCreateTemplate: (String, String, String) -> Boolean,
+    onUpdateTemplate: (String, String, String, String) -> Boolean,
+    onDeleteTemplate: (String) -> Boolean
 ) {
     val session = state.activeSession
     val reducedMotion = rememberReducedMotion()
@@ -714,14 +846,27 @@ private fun ChatScreen(
         },
         bottomBar = {
             if (session != null) {
-                ComposerBar(
-                    value = state.input,
-                    isGenerating = state.isGenerating,
-                    onValueChange = onInputChange,
-                    onSend = onSend,
-                    onStop = onStop,
-                    onMic = onMic
-                )
+                Column {
+                    if (session.incognito) {
+                        IncognitoBanner(
+                            onDiscard = {
+                                session.messages.forEach { message ->
+                                    telemetryCache.remove(message.id)
+                                    generationFootprints.remove(message.id)
+                                }
+                                onDiscardIncognito(session.id)
+                            }
+                        )
+                    }
+                    ComposerBar(
+                        value = state.input,
+                        isGenerating = state.isGenerating,
+                        onValueChange = onInputChange,
+                        onSend = onSend,
+                        onStop = onStop,
+                        onMic = onMic
+                    )
+                }
             }
         }
     ) { padding ->
@@ -823,8 +968,10 @@ private fun ChatScreen(
                                     backendLabel = backendLabel,
                                     estimatedTokens = m.estimatedTokens.coerceAtLeast(1)
                                 )
-                                generationFootprints[msg.id] = saved
-                                telemetryCache.put(msg.id, saved)
+                                if (IncognitoPolicy.allowsTelemetry(session)) {
+                                    generationFootprints[msg.id] = saved
+                                    telemetryCache.put(msg.id, saved)
+                                }
                                 // Tactile lock-in the exact frame the footer
                                 // becomes available.
                                 FridayHaptics.tickConfirm(view, reducedMotion)
@@ -860,6 +1007,26 @@ private fun ChatScreen(
                 item { Spacer(Modifier.height(12.dp)) }
             }
         }
+    }
+    if (state.templatesOpen) {
+        ChatTemplatesDialog(
+            templates = state.filteredChatTemplates,
+            allTemplates = state.chatTemplates,
+            searchQuery = state.templateSearchQuery,
+            editorOpen = state.templateEditorOpen,
+            editingTemplateId = state.editingTemplateId,
+            message = listOfNotNull(state.templateMessage, state.templatePersistenceError)
+                .joinToString("\n")
+                .ifBlank { null },
+            onSearchChange = onTemplateSearchChange,
+            onClose = onCloseTemplates,
+            onUse = onApplyTemplate,
+            onEdit = onEditTemplate,
+            onNew = onNewTemplate,
+            onCreate = onCreateTemplate,
+            onUpdate = onUpdateTemplate,
+            onDelete = onDeleteTemplate
+        )
     }
     hudMetrics?.let { metrics ->
         TelemetryHudSheet(
@@ -1195,8 +1362,267 @@ private fun formatDiagnostics(d: DiagnosticsInfo): String = buildString {
     d.modelLoadMs?.let { appendLine("Last model load: $it ms") }
     d.lastGenerationMs?.let { appendLine("Last generation: $it ms") }
     d.lastGenerationError?.let { appendLine("Last error: $it") }
+    d.lastPersistenceError?.let { appendLine("Last persistence error: $it") }
     appendLine("Sessions: ${d.sessionCount} (${d.messageCount} messages)")
     appendLine("TTS: ${if (d.ttsReady) "ready" else "unavailable"}")
+}
+
+@Composable
+private fun IncognitoBanner(onDiscard: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Default.VisibilityOff,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Incognito chat",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onDiscard) { Text("Discard") }
+        }
+        Text(
+            text = "Not saved on this device. F.R.I.D.A.Y. memories are off. Remote API mode still sends content to your configured remote provider.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun ChatTemplatesDialog(
+    templates: List<ChatTemplate>,
+    allTemplates: List<ChatTemplate>,
+    searchQuery: String,
+    editorOpen: Boolean,
+    editingTemplateId: String?,
+    message: String?,
+    onSearchChange: (String) -> Unit,
+    onClose: () -> Unit,
+    onUse: (String, Boolean) -> Boolean,
+    onEdit: (String?) -> Unit,
+    onNew: () -> Unit,
+    onCreate: (String, String, String) -> Boolean,
+    onUpdate: (String, String, String, String) -> Boolean,
+    onDelete: (String) -> Boolean
+) {
+    var pendingReplaceTemplateId by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteTemplateId by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Chat templates") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Search templates") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { onSearchChange("") }) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear template search")
+                            }
+                        }
+                    }
+                )
+                Spacer(Modifier.height(8.dp))
+                message?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                if (templates.isEmpty()) {
+                    Text(
+                        text = "No matching templates",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                        items(templates, key = { it.id }) { template ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = template.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (template.description.isNotBlank()) {
+                                    Text(
+                                        text = template.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = {
+                                        if (!onUse(template.id, false)) pendingReplaceTemplateId = template.id
+                                    }) { Text("Use") }
+                                    if (template.builtIn) {
+                                        Text(
+                                            text = "Built-in",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else {
+                                        TextButton(onClick = { onEdit(template.id) }) { Text("Edit") }
+                                        IconButton(onClick = { pendingDeleteTemplateId = template.id }) {
+                                            Icon(
+                                                Icons.Default.DeleteOutline,
+                                                contentDescription = "Delete template",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onNew) { Text("New template") }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose) { Text("Close") }
+        }
+    )
+
+    pendingReplaceTemplateId?.let { templateId ->
+        AlertDialog(
+            onDismissRequest = { pendingReplaceTemplateId = null },
+            title = { Text("Replace current draft?") },
+            text = { Text("Applying this template will replace the draft currently in the composer. Nothing is sent automatically.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onUse(templateId, true)
+                    pendingReplaceTemplateId = null
+                }) { Text("Replace") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingReplaceTemplateId = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    pendingDeleteTemplateId?.let { templateId ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteTemplateId = null },
+            title = { Text("Delete template?") },
+            text = { Text("Delete this custom template? Built-in templates are not affected.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDelete(templateId)
+                    pendingDeleteTemplateId = null
+                }) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteTemplateId = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (editorOpen) {
+        val editingTemplate = allTemplates.firstOrNull { it.id == editingTemplateId }
+        TemplateEditorDialog(
+            template = editingTemplate,
+            onDismiss = { onEdit(null) },
+            onCreate = onCreate,
+            onUpdate = onUpdate
+        )
+    }
+}
+
+@Composable
+private fun TemplateEditorDialog(
+    template: ChatTemplate?,
+    onDismiss: () -> Unit,
+    onCreate: (String, String, String) -> Boolean,
+    onUpdate: (String, String, String, String) -> Boolean
+) {
+    var title by remember(template?.id) { mutableStateOf(template?.title.orEmpty()) }
+    var body by remember(template?.id) { mutableStateOf(template?.body.orEmpty()) }
+    var description by remember(template?.id) { mutableStateOf(template?.description.orEmpty()) }
+    var validationMessage by remember(template?.id) { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (template == null) "New template" else "Edit template") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Title") }
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 3,
+                    maxLines = 8,
+                    label = { Text("Prompt body") }
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Description") }
+                )
+                validationMessage?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val saved = if (template == null) {
+                    onCreate(title, body, description)
+                } else {
+                    onUpdate(template.id, title, body, description)
+                }
+                if (!saved) validationMessage = "Enter a title and body."
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable

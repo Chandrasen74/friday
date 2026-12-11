@@ -1,6 +1,7 @@
 package com.friday.assistant.ai
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -152,5 +153,153 @@ class ResponseParserTest {
         assertEquals(16, error.limit)
         assertEquals(24, stream.bytesHandedOut)
         assertTrue(stream.bytesHandedOut < totalBytes)
+    }
+
+    @Test
+    fun parseStrictAcceptsPlainTextAndEveryRecognizedJsonBranch() {
+        assertEquals("plain response", ResponseParser.parseStrict("  plain response  "))
+
+        val payload = "recognized response"
+        val bodies = listOf(
+            "{\"choices\":[{\"message\":{\"content\":\"$payload\"}}]}",
+            "{\"choices\":[{\"text\":\"$payload\"}]}",
+            "{\"message\":{\"content\":\"$payload\"}}",
+            "{\"response\":\"$payload\"}",
+            "{\"output_text\":\"$payload\"}",
+            "{\"text\":\"$payload\"}",
+            "{\"result\":\"$payload\"}",
+            "{\"answer\":\"$payload\"}",
+            "{\"generated_text\":\"$payload\"}",
+            "{\"content\":[{\"type\":\"text\",\"text\":\"$payload\"}]}",
+            "{\"output\":[{\"text\":\"$payload\"}]}",
+            "{\"data\":{\"text\":\"$payload\"}}",
+            "{\"data\":{\"content\":\"$payload\"}}",
+            "{\"data\":[{\"text\":\"$payload\"}]}"
+        )
+
+        bodies.forEach { body ->
+            assertEquals(payload, ResponseParser.parseStrict(body))
+        }
+    }
+
+    @Test
+    fun parseStrictRejectsUnknownAndMalformedJson() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("{\"foo\":\"bar\"}")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("{\"malformed\":")
+        }
+    }
+
+    @Test
+    fun parseStrictAcceptsNullErrorAndSuccessfulCode() {
+        assertEquals(
+            "ok",
+            ResponseParser.parseStrict(
+                "{\"error\":null,\"code\":0,\"msg\":\"ok\",\"response\":\"ok\"}"
+            )
+        )
+    }
+
+    @Test
+    fun parseStrictRejectsCodeAndMessageErrorJson() {
+        val sentinel = "FRIDAY_REMOTE_ERROR_SENTINEL"
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("{\"code\":500,\"msg\":\"$sentinel\"}")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("{\"error_code\":500,\"error_message\":\"$sentinel\"}")
+        }
+    }
+
+    @Test
+    fun parseStrictUsesOnlyRecognizedSseSuccessEvent() {
+        val sentinel = "FRIDAY_REMOTE_ERROR_SENTINEL"
+        val body = listOf(
+            "data: {\"foo\":\"bar\"}",
+            "data: {\"code\":500,\"msg\":\"$sentinel\"}",
+            "data: {\"choices\":[{\"message\":{\"content\":\"valid only\"}}]}"
+        ).joinToString("\n")
+
+        val parsed = ResponseParser.parseStrict(body)
+
+        assertEquals("valid only", parsed)
+        assertFalse(parsed.contains(sentinel))
+    }
+
+    @Test
+    fun parseStrictRejectsSseWithoutRecognizedSuccessEvent() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("data: {\"foo\":\"bar\"}")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("data: {\"malformed\":")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("data: {\"code\":500,\"msg\":\"FRIDAY_REMOTE_ERROR_SENTINEL\"}")
+        }
+    }
+
+    @Test
+    fun parseStrictRejectsBomPrefixedUnknownJson() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("\uFEFF{\"foo\":\"bar\"}")
+        }
+    }
+
+    @Test
+    fun parseStrictRejectsBomPrefixedUnknownOnlySse() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("\uFEFFdata: {\"foo\":\"bar\"}\ndata: [DONE]")
+        }
+    }
+
+    @Test
+    fun parseStrictExtractsBomPrefixedRecognizedJson() {
+        assertEquals(
+            "recognized response",
+            ResponseParser.parseStrict("\uFEFF{\"response\":\"recognized response\"}")
+        )
+    }
+
+    @Test
+    fun parseStrictExtractsBomPrefixedRecognizedSse() {
+        assertEquals(
+            "recognized response",
+            ResponseParser.parseStrict("\uFEFFdata: {\"response\":\"recognized response\"}\ndata: [DONE]")
+        )
+    }
+
+    @Test
+    fun parseStrictExtractsBomPrefixedSsePayload() {
+        assertEquals(
+            "recognized response",
+            ResponseParser.parseStrict("data: \uFEFF{\"response\":\"recognized response\"}")
+        )
+    }
+
+    @Test
+    fun parseStrictMixedSseWithNestedBomUsesOnlyRecognizedSuccessEvent() {
+        val sentinel = "FRIDAY_REMOTE_ERROR_SENTINEL"
+        val body = listOf(
+            "data: {\"foo\":\"bar\"}",
+            "\uFEFFdata: {\"code\":500,\"msg\":\"$sentinel\"}",
+            "\uFEFFdata: {\"response\":\"valid only\"}",
+            "\uFEFFdata: [DONE]"
+        ).joinToString("\n")
+
+        val parsed = ResponseParser.parseStrict(body)
+
+        assertEquals("valid only", parsed)
+        assertFalse(parsed.contains(sentinel))
+    }
+
+    @Test
+    fun parseStrictRejectsBomPrefixedSseDoneOnly() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict("\uFEFFdata: [DONE]")
+        }
     }
 }

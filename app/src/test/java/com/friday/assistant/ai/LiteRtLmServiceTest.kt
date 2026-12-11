@@ -88,6 +88,51 @@ class LiteRtLmServiceTest {
     }
 
     @Test
+    fun nativeGenerationLifecycle_cancelBeforeTerminal_defersConversationClose() {
+        var cancellationRequested = false
+        var conversationClosed = false
+        val lifecycle = NativeGenerationLifecycle(
+            cancelNativeGeneration = { cancellationRequested = true },
+            closeNativeConversation = { conversationClosed = true }
+        )
+
+        lifecycle.cancel()
+        assertTrue(cancellationRequested)
+        assertFalse(conversationClosed)
+
+        lifecycle.terminate()
+        assertTrue(conversationClosed)
+    }
+
+    @Test
+    fun nativeGenerationLifecycle_terminalBeforeCancel_closesWithoutCancellation() {
+        var cancellationRequested = false
+        var conversationClosed = false
+        val lifecycle = NativeGenerationLifecycle(
+            cancelNativeGeneration = { cancellationRequested = true },
+            closeNativeConversation = { conversationClosed = true }
+        )
+
+        lifecycle.terminate()
+        lifecycle.cancel()
+
+        assertFalse(cancellationRequested)
+        assertTrue(conversationClosed)
+    }
+
+    @Test
+    fun sanitizedInferenceFailureDoesNotExposeInjectedThrowableMessage() {
+        val sentinel = "FRIDAY_LOCAL_FAILURE_SENTINEL"
+        val failure = LiteRtLmService.sanitizedInferenceFailure(
+            IllegalStateException(sentinel)
+        )
+
+        assertEquals("Local model inference failed.", failure.message)
+        assertFalse(failure.message.orEmpty().contains(sentinel))
+        assertNull(failure.cause)
+    }
+
+    @Test
     fun staleTmpCleanup_simulatedOnFailure() {
         val outDir = tempFolder.newFolder("models")
         val tmp = File(outDir, "model.litertlm.tmp")

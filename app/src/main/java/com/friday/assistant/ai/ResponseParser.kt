@@ -100,6 +100,131 @@ object ResponseParser {
         return cap(trimmed, FALLBACK_CHARS)
     }
 
+    fun parseStrict(text: String, maxChars: Int = MAX_RECOGNIZED_CHARS): String {
+        val trimmed = text.trim().trimStart('\uFEFF').trim()
+        if (trimmed.startsWith("{")) {
+            return parseStrictJson(trimmed, maxChars)
+        }
+        if (trimmed.startsWith("[")) {
+            throw strictParseFailure()
+        }
+        if (hasSseDataEvent(trimmed)) {
+            return parseStrictSse(trimmed, maxChars)
+        }
+        return parse(trimmed, maxChars)
+    }
+
+    internal fun hasRecognizedJsonContent(json: JSONObject): Boolean =
+        extractRecognizedJsonContent(json) != null
+
+    internal fun hasRecognizedSseSuccessEvent(text: String): Boolean {
+        val trimmed = text.trim()
+        if (!hasSseDataEvent(trimmed)) return false
+
+        return ssePayloads(trimmed).any { payload ->
+            val json = try {
+                JSONObject(payload)
+            } catch (_: Exception) {
+                null
+            } ?: return@any false
+
+            if (RemoteErrorPolicy.isErrorShapedResponse(payload)) return@any false
+            extractRecognizedJsonContent(json) != null
+        }
+    }
+
+    private fun parseStrictJson(text: String, maxChars: Int): String {
+        val json = try {
+            JSONObject(text)
+        } catch (_: Exception) {
+            throw strictParseFailure()
+        }
+        if (RemoteErrorPolicy.isErrorShapedResponse(text)) {
+            throw strictParseFailure()
+        }
+        val content = extractRecognizedJsonContent(json) ?: throw strictParseFailure()
+        return cap(content, maxChars)
+    }
+
+    private fun parseStrictSse(text: String, maxChars: Int): String {
+        val parts = ssePayloads(text).mapNotNull { payload ->
+            val json = try {
+                JSONObject(payload)
+            } catch (_: Exception) {
+                null
+            } ?: return@mapNotNull null
+
+            if (RemoteErrorPolicy.isErrorShapedResponse(payload)) return@mapNotNull null
+            extractRecognizedJsonContent(json)
+        }.filter { it.isNotBlank() }
+
+        if (parts.isEmpty()) throw strictParseFailure()
+
+        val joined = parts.joinToString("")
+        val cumulative = parts.size > 1 && parts.zipWithNext().all { (a, b) -> b.startsWith(a) }
+        return cap(if (cumulative) parts.last() else joined, maxChars)
+    }
+
+    private fun extractRecognizedJsonContent(json: JSONObject): String? {
+        val choices = json.optJSONArray("choices")
+        if (choices != null && choices.length() > 0) {
+            val first = choices.optJSONObject(0)
+            val message = first?.optJSONObject("message")
+            val content = extractText(message?.opt("content"))
+                .ifBlank { extractText(first?.opt("text")) }
+            if (content.isNotBlank()) return content
+        }
+
+        json.optJSONObject("message")?.let { message ->
+            val content = extractText(message.opt("content"))
+            if (content.isNotBlank()) return content
+        }
+
+        listOf("response", "output_text", "text", "result", "answer", "generated_text").forEach { key ->
+            val content = extractText(json.opt(key))
+            if (content.isNotBlank()) return content
+        }
+
+        json.optJSONArray("content")?.let { contentArray ->
+            val content = extractText(contentArray)
+            if (content.isNotBlank()) return content
+        }
+
+        json.optJSONArray("output")?.let { outputArray ->
+            val content = extractText(outputArray)
+            if (content.isNotBlank()) return content
+        }
+
+        json.optJSONObject("data")?.let { data ->
+            val content = extractText(data.opt("text")).ifBlank { extractText(data.opt("content")) }
+            if (content.isNotBlank()) return content
+        }
+
+        json.optJSONArray("data")?.let { dataArray ->
+            val content = extractText(dataArray)
+            if (content.isNotBlank()) return content
+        }
+
+        return null
+    }
+
+    private fun hasSseDataEvent(text: String): Boolean =
+        text.lineSequence().any { it.trimBomPrefix().startsWith("data:") }
+
+    private fun ssePayloads(text: String): List<String> =
+        text.lineSequence()
+            .map { it.trimBomPrefix() }
+            .filter { it.startsWith("data:") }
+            .map { it.removePrefix("data:").trimBomPrefix() }
+            .filter { it.isNotBlank() && it != "[DONE]" }
+            .toList()
+
+    private fun String.trimBomPrefix(): String =
+        trim().trimStart('\uFEFF').trim()
+
+    private fun strictParseFailure(): Nothing =
+        throw IllegalArgumentException("Remote response does not contain recognized content.")
+
     fun extractError(text: String, maxChars: Int = MAX_ERROR_CHARS): String {
         val extracted = try {
             val json = JSONObject(text.trim())

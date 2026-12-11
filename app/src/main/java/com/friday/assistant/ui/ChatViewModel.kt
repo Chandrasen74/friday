@@ -8,13 +8,25 @@ import com.friday.assistant.ai.ApiInferenceService
 import com.friday.assistant.ai.CredentialBinding
 import com.friday.assistant.ai.EndpointSecurity
 import com.friday.assistant.ai.LiteRtLmService
+import com.friday.assistant.ai.RemoteErrorPolicy
 import com.friday.assistant.data.ApiEndpointConfig
 import com.friday.assistant.data.ChatMessage
 import com.friday.assistant.data.ChatRole
 import com.friday.assistant.data.ChatSession
 import com.friday.assistant.data.ChatStore
+import com.friday.assistant.data.ChatTemplate
+import com.friday.assistant.data.ChatTemplateComposer
+import com.friday.assistant.data.ChatTemplateDefaults
+import com.friday.assistant.data.ChatTemplateFactory
+import com.friday.assistant.data.ChatTemplateLimits
+import com.friday.assistant.data.ChatTemplateSearch
+import com.friday.assistant.data.ChatTemplateStore
+import com.friday.assistant.data.ConversationSearch
+import com.friday.assistant.data.ConversationSearchResult
 import com.friday.assistant.data.GenerationMetrics
 import com.friday.assistant.data.InferenceMode
+import com.friday.assistant.data.IncognitoPolicy
+import com.friday.assistant.data.LocalPersistencePolicy
 import com.friday.assistant.data.MemoryContext
 import com.friday.assistant.data.MemoryItem
 import com.friday.assistant.data.MemorySnapshot
@@ -47,6 +59,7 @@ data class DiagnosticsInfo(
     val modelLoadMs: Long? = null,
     val lastGenerationMs: Long? = null,
     val lastGenerationError: String? = null,
+    val lastPersistenceError: String? = null,
     val sessionCount: Int = 0,
     val messageCount: Int = 0,
     val ttsReady: Boolean = false
@@ -66,6 +79,8 @@ data class ChatUiState(
     val inferenceMode: InferenceMode = InferenceMode.LOCAL,
     val apiConfig: ApiEndpointConfig = ApiEndpointConfig(),
     val metrics: GenerationMetrics = GenerationMetrics(),
+    val lastGenerationError: String? = null,
+    val lastPersistenceError: String? = null,
     val editingMessageId: String? = null,
     val availableModels: List<String> = emptyList(),
     val apiTestMessage: String? = null,
@@ -77,10 +92,25 @@ data class ChatUiState(
     val speakReplies: Boolean = false,
     val speakingMessageId: String? = null,
     val diagnostics: DiagnosticsInfo = DiagnosticsInfo(),
-    val bundledCopyProgress: LiteRtLmService.BundledCopyProgress? = null
+    val bundledCopyProgress: LiteRtLmService.BundledCopyProgress? = null,
+    val sessionSearchQuery: String = "",
+    val chatTemplates: List<ChatTemplate> = ChatTemplateDefaults.builtIns,
+    val templateSearchQuery: String = "",
+    val templatesOpen: Boolean = false,
+    val templateEditorOpen: Boolean = false,
+    val editingTemplateId: String? = null,
+    val selectedTemplateId: String? = null,
+    val templateMessage: String? = null,
+    val templatePersistenceError: String? = null
 ) {
     val activeSession: ChatSession?
         get() = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
+
+    val sessionSearchResults: List<ConversationSearchResult>
+        get() = ConversationSearch.searchConversations(sessions, sessionSearchQuery)
+
+    val filteredChatTemplates: List<ChatTemplate>
+        get() = ChatTemplateSearch.filter(chatTemplates, templateSearchQuery)
 }
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
@@ -88,12 +118,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val localService = LiteRtLmService(application.applicationContext)
     private val apiService = ApiInferenceService(application.applicationContext)
     private val chatStore = ChatStore(application.applicationContext)
+    private val chatTemplateStore = ChatTemplateStore(application.applicationContext)
     private val memoryStore = MemoryStore(application.applicationContext)
     private val tts = TtsService(application.applicationContext)
     private var generationJob: Job? = null
     private val generationId = AtomicLong(0L)
     @Volatile private var activeGenerationId: Long = 0L
+    private val generationErrorLock = Any()
     @Volatile private var lastGenerationError: String? = null
+    @Volatile private var lastGenerationErrorSessionId: String? = null
+    private val persistenceErrorLock = Any()
+    @Volatile private var lastPersistenceError: String? = null
     @Volatile private var lastGenerationMs: Long? = null
     @Volatile private var lastModelLoadMs: Long? = null
     @Volatile private var speakingMessageId: String? = null
@@ -110,6 +145,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val savedSpeakReplies = appPrefs.getBoolean("speak_replies", false)
         val (savedSessions, savedActiveId) = chatStore.load()
         val memorySnapshot = memoryStore.load()
+        val customTemplates = runCatching { chatTemplateStore.loadCustomTemplates() }.getOrDefault(emptyList())
         val sessions = if (savedSessions.isNotEmpty()) {
             savedSessions.map { s -> s.copy(messages = s.messages.map { it.copy(isStreaming = false) }) }
         } else {
@@ -128,7 +164,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             personaConfig = memorySnapshot.persona,
             memories = memorySnapshot.memories,
             pendingMemories = memorySnapshot.pending,
-            speakReplies = savedSpeakReplies
+            speakReplies = savedSpeakReplies,
+            chatTemplates = ChatTemplateDefaults.builtIns + customTemplates
         )
         pushDiagnostics()
         tts.onSpeakingChanged = { speaking -> if (!speaking) setSpeakingMessage(null) }
@@ -149,8 +186,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.orEmpty()
             } catch (e: Exception) {
-                copyErrorMessage = e.message ?: "Failed to prepare bundled models"
-                Log.e("FRIDAY", "MODEL: bundled copy failed for startup", e)
+                copyErrorMessage = "Failed to prepare bundled models"
+                Log.e("FRIDAY", "MODEL: bundled copy failed for startup: ${e.javaClass.simpleName}")
             } finally {
                 copyComplete = true
                 _uiState.update { it.copy(bundledCopyProgress = null) }
@@ -193,12 +230,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             lastModelLoadMs = System.currentTimeMillis() - t0
             Log.i(
                 "FRIDAY",
-                "MODEL: startup load ${result.fold(onSuccess = { "ok" }, onFailure = { "failed: ${it.message}" })} in $lastModelLoadMs ms (${chosen.substringAfterLast('/')})"
+                "MODEL: startup load ${result.fold(onSuccess = { "ok" }, onFailure = { "failed: ${it.javaClass.simpleName}" })} in $lastModelLoadMs ms (${chosen.substringAfterLast('/')})"
             )
             _uiState.update { state ->
                 state.copy(
-                    modelStatus = result.getOrElse { e ->
-                        localService.currentStatus(configuredPath = chosen, error = e.message ?: "Failed to load model")
+                    modelStatus = result.getOrElse {
+                        localService.currentStatus(configuredPath = chosen, error = "Failed to load model")
                     }
                 )
             }
@@ -207,6 +244,133 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onInputChange(value: String) { _uiState.update { it.copy(input = value) } }
+
+    fun setSessionSearchQuery(value: String) {
+        _uiState.update {
+            it.copy(sessionSearchQuery = value.trim().take(ConversationSearch.MAX_QUERY_LENGTH))
+        }
+    }
+
+    fun clearSessionSearch() {
+        _uiState.update { it.copy(sessionSearchQuery = "") }
+    }
+
+    fun setTemplateSearchQuery(value: String) {
+        _uiState.update {
+            it.copy(templateSearchQuery = value.trim().take(ChatTemplateLimits.MAX_SEARCH_QUERY_LENGTH))
+        }
+    }
+
+    fun openTemplates(open: Boolean) {
+        _uiState.update {
+            it.copy(
+                templatesOpen = open,
+                templateEditorOpen = if (open) it.templateEditorOpen else false,
+                editingTemplateId = if (open) it.editingTemplateId else null,
+                templateMessage = null
+            )
+        }
+    }
+
+    fun setEditingTemplate(id: String?) {
+        _uiState.update {
+            it.copy(
+                templateEditorOpen = id != null,
+                editingTemplateId = id,
+                templateMessage = null
+            )
+        }
+    }
+
+    fun openNewTemplateEditor() {
+        _uiState.update {
+            it.copy(
+                templateEditorOpen = true,
+                editingTemplateId = null,
+                templateMessage = null
+            )
+        }
+    }
+
+    fun createTemplate(title: String, body: String, description: String = ""): Boolean {
+        val template = ChatTemplateFactory.create(title = title, body = body, description = description) ?: run {
+            _uiState.update { it.copy(templateMessage = "Template title and body are required.") }
+            return false
+        }
+        _uiState.update {
+            it.copy(
+                chatTemplates = it.chatTemplates + template,
+                templateEditorOpen = false,
+                editingTemplateId = null,
+                selectedTemplateId = template.id,
+                templateMessage = "Template created."
+            )
+        }
+        persistTemplates()
+        return true
+    }
+
+    fun updateTemplate(id: String, title: String, body: String, description: String = ""): Boolean {
+        val existing = _uiState.value.chatTemplates.firstOrNull { it.id == id } ?: return false
+        val updated = ChatTemplateFactory.update(
+            existing = existing,
+            title = title,
+            body = body,
+            description = description
+        ) ?: run {
+            _uiState.update { it.copy(templateMessage = "Template title and body are required.") }
+            return false
+        }
+        _uiState.update {
+            it.copy(
+                chatTemplates = it.chatTemplates.map { template -> if (template.id == id) updated else template },
+                templateEditorOpen = false,
+                editingTemplateId = null,
+                selectedTemplateId = id,
+                templateMessage = "Template updated."
+            )
+        }
+        persistTemplates()
+        return true
+    }
+
+    fun deleteTemplate(id: String): Boolean {
+        val existing = _uiState.value.chatTemplates.firstOrNull { it.id == id } ?: return false
+        if (existing.builtIn) return false
+        _uiState.update {
+            it.copy(
+                chatTemplates = it.chatTemplates.filterNot { template -> template.id == id },
+                templateEditorOpen = if (it.editingTemplateId == id) false else it.templateEditorOpen,
+                editingTemplateId = if (it.editingTemplateId == id) null else it.editingTemplateId,
+                selectedTemplateId = if (it.selectedTemplateId == id) null else it.selectedTemplateId,
+                templateMessage = "Template deleted."
+            )
+        }
+        persistTemplates()
+        return true
+    }
+
+    fun applyTemplate(id: String, replaceExisting: Boolean): Boolean {
+        val template = _uiState.value.chatTemplates.firstOrNull { it.id == id } ?: return false
+        val application = ChatTemplateComposer.apply(
+            currentDraft = _uiState.value.input,
+            body = template.body,
+            replaceExisting = replaceExisting
+        )
+        if (!application.applied) return false
+        _uiState.update {
+            it.copy(
+                input = application.draft,
+                selectedTemplateId = id,
+                templatesOpen = false,
+                templateEditorOpen = false,
+                editingTemplateId = null,
+                templateMessage = null
+            )
+        }
+        return true
+    }
+
     fun toggleSettings(open: Boolean) {
         _uiState.update { it.copy(settingsOpen = open, chatsStorageOpen = if (open) it.chatsStorageOpen else false, personaMemoryOpen = if (open) it.personaMemoryOpen else false) }
         if (open) pushDiagnostics()
@@ -265,7 +429,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(apiTestMessage = "Testing endpoint...") }
             val res = runCatching { apiService.testEndpoint(config) }
-            _uiState.update { it.copy(apiTestMessage = res.getOrElse { "Test failed: ${it.message}" }) }
+            _uiState.update {
+                val message = res.fold(
+                    onSuccess = { RemoteErrorPolicy.endpointTestSuccessMessage() },
+                    onFailure = { RemoteErrorPolicy.endpointTestFailureMessage() }
+                )
+                it.copy(apiTestMessage = message)
+            }
         }
     }
 
@@ -322,9 +492,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             modelFile = s.modelStatus.resolvedPath?.substringAfterLast('/') ?: s.modelPathInput.substringAfterLast('/'),
             modelLoadMs = lastModelLoadMs,
             lastGenerationMs = lastGenerationMs,
-            lastGenerationError = lastGenerationError,
-            sessionCount = s.sessions.size,
-            messageCount = s.sessions.sumOf { it.messages.size },
+            lastGenerationError = if (
+                lastGenerationErrorSessionId == null || lastGenerationErrorSessionId == s.activeSessionId
+            ) lastGenerationError else null,
+            lastPersistenceError = lastPersistenceError,
+            sessionCount = s.sessions.count { !it.incognito },
+            messageCount = s.sessions.filterNot { it.incognito }.sumOf { it.messages.size },
             ttsReady = tts.isReady()
         )
     }
@@ -332,6 +505,52 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun pushDiagnostics() {
         _uiState.update { it.copy(diagnostics = buildDiagnostics()) }
     }
+
+    private fun updateLastGenerationError(
+        sessionId: String? = null,
+        transform: (String?) -> String?
+    ): Boolean = synchronized(generationErrorLock) {
+        val next = transform(lastGenerationError)
+        val nextSessionId = if (next == null) null else sessionId
+        if (next == lastGenerationError && nextSessionId == lastGenerationErrorSessionId) {
+            return@synchronized false
+        }
+        lastGenerationError = next
+        lastGenerationErrorSessionId = nextSessionId
+        _uiState.update { it.copy(lastGenerationError = next) }
+        true
+    }
+
+    private fun clearLastGenerationError() {
+        updateLastGenerationError { null }
+    }
+
+    private fun clearLastGenerationErrorForSession(sessionId: String) {
+        synchronized(generationErrorLock) {
+            if (lastGenerationErrorSessionId != sessionId) return@synchronized
+            lastGenerationError = null
+            lastGenerationErrorSessionId = null
+            _uiState.update { it.copy(lastGenerationError = null) }
+        }
+    }
+
+    private fun clearLastGenerationErrorIfMatches(message: String) {
+        synchronized(generationErrorLock) {
+            if (lastGenerationError != message) return@synchronized
+            lastGenerationError = null
+            lastGenerationErrorSessionId = null
+            _uiState.update { it.copy(lastGenerationError = null) }
+        }
+    }
+
+    private fun updateLastPersistenceError(transform: (String?) -> String?): Boolean =
+        synchronized(persistenceErrorLock) {
+            val next = transform(lastPersistenceError)
+            if (next == lastPersistenceError) return@synchronized false
+            lastPersistenceError = next
+            _uiState.update { it.copy(lastPersistenceError = next) }
+            true
+        }
 
     private fun updateApi(transform: (ApiEndpointConfig) -> ApiEndpointConfig) {
         _uiState.update { state ->
@@ -345,6 +564,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private val chatPersistMutex = Mutex()
     private var chatPersistJob: Job? = null
+    private val templatePersistMutex = Mutex()
+    private var templatePersistJob: Job? = null
     private val memoryPersistMutex = Mutex()
     private var memoryPersistJob: Job? = null
 
@@ -353,7 +574,36 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         chatPersistJob = viewModelScope.launch(Dispatchers.IO) {
             chatPersistMutex.withLock {
                 val snapshot = _uiState.value
-                chatStore.save(snapshot.sessions, snapshot.activeSessionId)
+                val normalSessions = snapshot.sessions.filterNot { it.incognito }
+                val activeId = normalSessions
+                    .firstOrNull { it.id == snapshot.activeSessionId }
+                    ?.id
+                    ?: normalSessions.firstOrNull()?.id
+                    .orEmpty()
+                val saved = chatStore.save(normalSessions, activeId)
+                val changed = updateLastPersistenceError { currentError ->
+                    LocalPersistencePolicy.persistenceErrorAfterSave(currentError, saved)
+                }
+                if (!saved || changed) pushDiagnostics()
+            }
+        }
+    }
+
+    private fun persistTemplates() {
+        templatePersistJob?.cancel()
+        templatePersistJob = viewModelScope.launch(Dispatchers.IO) {
+            templatePersistMutex.withLock {
+                val customTemplates = _uiState.value.chatTemplates.filterNot { it.builtIn }
+                val saved = chatTemplateStore.saveCustomTemplates(customTemplates)
+                _uiState.update { state ->
+                    state.copy(
+                        templatePersistenceError = if (saved) {
+                            null
+                        } else {
+                            LocalPersistencePolicy.TEMPLATE_SAVE_ERROR
+                        }
+                    )
+                }
             }
         }
     }
@@ -455,8 +705,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun extractMemoriesFromCurrentChat() {
+        val session = _uiState.value.activeSession
+        if (session != null) {
+            val disabledMessage = MemoryContext.extractionDisabledMessage(session)
+            if (disabledMessage != null) {
+                _uiState.update { it.copy(memoryBusyMessage = disabledMessage) }
+                return
+            }
+        }
         if (_uiState.value.isGenerating || _uiState.value.isMemoryBusy) return
-        val session = _uiState.value.activeSession ?: run {
+        if (session == null) {
             _uiState.update { it.copy(memoryBusyMessage = "No active chat to extract memories from.") }
             return
         }
@@ -566,7 +824,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     persistMemory()
                 }
             } catch (e: Exception) {
-                _uiState.update { it.copy(isMemoryBusy = false, memoryBusyMessage = "Memory extraction failed: ${e.message ?: "unknown error"}") }
+                val safeError = IncognitoPolicy.sanitizeGenerationFailure(
+                    session = session,
+                    rawMessage = e.message,
+                    remote = mode == InferenceMode.REMOTE_API
+                )
+                _uiState.update {
+                    it.copy(isMemoryBusy = false, memoryBusyMessage = "Memory extraction failed: $safeError")
+                }
             }
         }
     }
@@ -590,12 +855,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun newSession() {
         if (_uiState.value.isGenerating) stopGeneration()
+        clearLastGenerationError()
         val session = ChatSession(
             title = "New session",
             messages = listOf(ChatMessage(role = ChatRole.ASSISTANT, content = "New session started. How can I help?"))
         )
         _uiState.update { state ->
-            state.copy(sessions = listOf(session) + state.sessions, activeSessionId = session.id, input = "", settingsOpen = false, chatsStorageOpen = false, editingMessageId = null)
+            state.copy(
+                sessions = listOf(session) + state.sessions,
+                activeSessionId = session.id,
+                input = "",
+                sessionSearchQuery = "",
+                settingsOpen = false,
+                chatsStorageOpen = false,
+                editingMessageId = null
+            )
         }
         persistChats()
         pushDiagnostics()
@@ -605,25 +879,112 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun newIncognitoSession() {
+        if (_uiState.value.isGenerating) stopGeneration()
+        clearLastGenerationError()
+        val session = ChatSession(
+            title = "Incognito chat",
+            messages = listOf(ChatMessage(role = ChatRole.ASSISTANT, content = "Incognito chat started. How can I help?")),
+            incognito = true
+        )
+        _uiState.update { state ->
+            state.copy(
+                sessions = listOf(session) + state.sessions,
+                activeSessionId = session.id,
+                input = "",
+                sessionSearchQuery = "",
+                settingsOpen = false,
+                chatsStorageOpen = false,
+                editingMessageId = null
+            )
+        }
+        persistChats()
+        pushDiagnostics()
+    }
+
     fun selectSession(id: String) {
         if (_uiState.value.isGenerating) stopGeneration()
-        _uiState.update { it.copy(activeSessionId = id, settingsOpen = false, chatsStorageOpen = false, editingMessageId = null) }
+        _uiState.update {
+            it.copy(
+                activeSessionId = id,
+                sessionSearchQuery = "",
+                settingsOpen = false,
+                chatsStorageOpen = false,
+                editingMessageId = null
+            )
+        }
         persistChats()
+        pushDiagnostics()
     }
 
     fun deleteSession(id: String) {
+        val target = _uiState.value.sessions.firstOrNull { it.id == id } ?: return
+        if (target.incognito) {
+            discardIncognitoSession(id)
+            return
+        }
         if (_uiState.value.activeSessionId == id && _uiState.value.isGenerating) stopGeneration()
+        clearLastGenerationErrorForSession(id)
         _uiState.update { state ->
             val remaining = state.sessions.filterNot { it.id == id }
             if (remaining.isEmpty()) {
                 state.copy(sessions = emptyList(), activeSessionId = "", editingMessageId = null, input = "")
             } else {
-                val active = if (state.activeSessionId == id) remaining.first().id else state.activeSessionId
+                val active = if (state.activeSessionId == id) {
+                    remaining.firstOrNull { !it.incognito }?.id ?: remaining.first().id
+                } else {
+                    state.activeSessionId
+                }
                 state.copy(sessions = remaining, activeSessionId = active, editingMessageId = if (state.activeSessionId == id) null else state.editingMessageId)
             }
         }
         persistChats()
         pushDiagnostics()
+    }
+
+    fun discardIncognitoSession(id: String): Boolean {
+        val target = _uiState.value.sessions.firstOrNull { it.id == id } ?: return false
+        if (!target.incognito) return false
+        val wasActive = _uiState.value.activeSessionId == id
+        if (wasActive && _uiState.value.isGenerating) stopGeneration()
+        if (wasActive) {
+            tts.stop()
+            setSpeakingMessage(null)
+        }
+
+        _uiState.update { state ->
+            val remaining = state.sessions.filterNot { it.id == id }
+            if (!wasActive) {
+                state.copy(sessions = remaining)
+            } else {
+                val normalSession = remaining.firstOrNull { !it.incognito }
+                if (normalSession != null) {
+                    state.copy(
+                        sessions = remaining,
+                        activeSessionId = normalSession.id,
+                        input = "",
+                        sessionSearchQuery = "",
+                        editingMessageId = null
+                    )
+                } else {
+                    val replacement = ChatSession(
+                        title = "New session",
+                        messages = listOf(ChatMessage(role = ChatRole.ASSISTANT, content = "New session started. How can I help?"))
+                    )
+                    state.copy(
+                        sessions = listOf(replacement) + remaining,
+                        activeSessionId = replacement.id,
+                        input = "",
+                        sessionSearchQuery = "",
+                        editingMessageId = null
+                    )
+                }
+            }
+        }
+        clearLastGenerationErrorForSession(id)
+        persistChats()
+        pushDiagnostics()
+        return true
     }
 
     fun loadModel() {
@@ -637,11 +998,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val t0 = System.currentTimeMillis()
             val result = localService.loadModel(path, _uiState.value.useGpu)
             lastModelLoadMs = System.currentTimeMillis() - t0
-            Log.i("FRIDAY", "MODEL: ${result.fold(onSuccess = { "loaded" }, onFailure = { "failed: ${it.message}" })} in $lastModelLoadMs ms (${path.substringAfterLast('/')})")
+            Log.i("FRIDAY", "MODEL: ${result.fold(onSuccess = { "loaded" }, onFailure = { "failed: ${it.javaClass.simpleName}" })} in $lastModelLoadMs ms (${path.substringAfterLast('/')})")
             _uiState.update { state ->
                 state.copy(
-                    modelStatus = result.getOrElse { e ->
-                        localService.currentStatus(configuredPath = path, error = e.message ?: "Failed to load model")
+                    modelStatus = result.getOrElse {
+                        localService.currentStatus(configuredPath = path, error = "Failed to load model")
                     }
                 )
             }
@@ -724,6 +1085,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearCurrentSession() {
+        val state = _uiState.value
+        if (IncognitoPolicy.shouldDiscardOnClear(state.activeSession)) {
+            discardIncognitoSession(state.activeSessionId)
+            return
+        }
         if (_uiState.value.isGenerating) stopGeneration()
         val sessionId = _uiState.value.activeSessionId
         _uiState.update { state ->
@@ -735,6 +1101,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 ) else s
             })
         }
+        clearLastGenerationErrorForSession(sessionId)
         persistChats()
         pushDiagnostics()
         if (_uiState.value.speakReplies) {
@@ -745,14 +1112,36 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAllChats() {
         if (_uiState.value.isGenerating) stopGeneration()
-        _uiState.update { it.copy(sessions = emptyList(), activeSessionId = "", input = "", editingMessageId = null) }
+        clearLastGenerationError()
+        _uiState.update {
+            it.copy(
+                sessions = emptyList(),
+                activeSessionId = "",
+                input = "",
+                sessionSearchQuery = "",
+                editingMessageId = null
+            )
+        }
         chatPersistJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
             chatPersistMutex.withLock {
-                chatStore.clear()
+                val cleared = chatStore.clear()
+                if (cleared) {
+                    updateLastPersistenceError { currentError ->
+                        LocalPersistencePolicy.persistenceErrorAfterSave(currentError, saveSucceeded = true)
+                    }
+                    clearLastGenerationErrorIfMatches(LocalPersistencePolicy.CHAT_HISTORY_SAVE_ERROR)
+                } else {
+                    updateLastPersistenceError {
+                        LocalPersistencePolicy.CHAT_HISTORY_SAVE_ERROR
+                    }
+                    updateLastGenerationError {
+                        LocalPersistencePolicy.CHAT_HISTORY_SAVE_ERROR
+                    }
+                }
+                pushDiagnostics()
             }
         }
-        pushDiagnostics()
     }
 
     fun exportChatsJson(): String {
@@ -775,6 +1164,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 personaMemoryOpen = false,
                 editingMessageId = null,
                 input = "",
+                sessionSearchQuery = "",
                 isGenerating = false
             )
         }
@@ -864,10 +1254,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun isValidEndpointUrl(url: String): Boolean =
         EndpointSecurity.isSecureEndpoint(url.trim())
 
-    private fun activeMemories(): List<String> = _uiState.value.let { s ->
-        if (s.personaConfig.useMemories) MemoryContext.approvedContents(s.memories) else emptyList()
-    }
-
     private fun isActiveGeneration(id: Long): Boolean = activeGenerationId == id
 
     private fun startGeneration(sessionId: String, prompt: String, history: List<ChatMessage>, assistantId: String) {
@@ -876,18 +1262,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val start = System.currentTimeMillis()
         val modeLabel = if (_uiState.value.inferenceMode == InferenceMode.REMOTE_API) "remote" else "local"
         val modelName = if (_uiState.value.inferenceMode == InferenceMode.REMOTE_API) {
-            _uiState.value.apiConfig.model.ifBlank { _uiState.value.apiConfig.baseUrl.substringAfterLast('/').ifBlank { "remote-api" } }
+            _uiState.value.apiConfig.model.ifBlank { "remote-api" }
         } else {
             _uiState.value.modelStatus.resolvedPath?.substringAfterLast('/') ?: "local-model"
         }
+        val generationSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+        val personaConfigSnapshot = _uiState.value.personaConfig
+        val memoryItemsSnapshot = _uiState.value.memories
+        val persona = personaConfigSnapshot.systemPrompt
+        val memories = generationSession?.let {
+            MemoryContext.forSession(it, personaConfigSnapshot.useMemories, memoryItemsSnapshot)
+        }.orEmpty()
         _uiState.update { it.copy(metrics = GenerationMetrics(startedAtMs = start, modelName = modelName, mode = modeLabel)) }
         Log.i("FRIDAY", "GEN: start mode=$modeLabel model=$modelName history=${history.size}")
         generationJob = viewModelScope.launch {
             val mode = _uiState.value.inferenceMode
             val apiConfig = _uiState.value.apiConfig
             val localStatus = _uiState.value.modelStatus
-            val persona = _uiState.value.personaConfig.systemPrompt
-            val memories = activeMemories()
             var first = true
             var chunks = 0
             var terminalHandled = false
@@ -905,8 +1296,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             if (isActiveGeneration(myId)) {
                                 _uiState.update { it.copy(metrics = it.metrics.copy(firstTokenAtMs = it.metrics.firstTokenAtMs ?: now, finishedAtMs = now, outputChars = reply.length, chunkCount = chunks)) }
                             }
-                            appendToAssistant(sessionId, assistantId, reply.ifBlank { "(empty response)" }, done = true, error = false)
-                            maybeSpeakReply(reply, assistantId)
+                            if (isActiveGeneration(myId)) {
+                                appendToAssistant(sessionId, assistantId, reply.ifBlank { "(empty response)" }, done = true, error = false)
+                                maybeSpeakReply(reply, assistantId)
+                            }
                         }
                     }
                     localStatus.isReady -> {
@@ -936,15 +1329,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         if (isActiveGeneration(myId)) {
                             _uiState.update { it.copy(metrics = it.metrics.copy(finishedAtMs = System.currentTimeMillis(), outputChars = latest.length, chunkCount = chunks)) }
                         }
-                        appendToAssistant(sessionId, assistantId, latest.ifBlank { "(empty response)" }, done = true, error = false)
-                        maybeSpeakReply(latest, assistantId)
+                        if (isActiveGeneration(myId)) {
+                            appendToAssistant(sessionId, assistantId, latest.ifBlank { "(empty response)" }, done = true, error = false)
+                            maybeSpeakReply(latest, assistantId)
+                        }
                     }
                     else -> {
                         val fallback = buildFallbackReply(prompt, localStatus, apiConfig)
                         if (isActiveGeneration(myId)) {
                             _uiState.update { it.copy(metrics = it.metrics.copy(finishedAtMs = System.currentTimeMillis(), outputChars = fallback.length, chunkCount = 1)) }
                         }
-                        appendToAssistant(sessionId, assistantId, fallback, done = true, error = false)
+                        if (isActiveGeneration(myId)) {
+                            appendToAssistant(sessionId, assistantId, fallback, done = true, error = false)
+                        }
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -966,9 +1363,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 if (isActiveGeneration(myId)) {
-                    val msg = "Error: ${e.message ?: "generation failed"}"
-                    lastGenerationError = e.message ?: "generation failed"
-                    Log.w("FRIDAY", "GEN: error: ${e.message}")
+                    val safeError = IncognitoPolicy.sanitizeGenerationFailure(
+                        session = generationSession,
+                        rawMessage = e.message,
+                        remote = mode == InferenceMode.REMOTE_API
+                    )
+                    val msg = "Error: $safeError"
+                    updateLastGenerationError(sessionId) { safeError }
+                    Log.w("FRIDAY", "GEN: error: $safeError")
                     _uiState.update { state ->
                         if (isActiveGeneration(myId)) state.copy(metrics = state.metrics.copy(finishedAtMs = System.currentTimeMillis(), outputChars = msg.length, chunkCount = chunks)) else state
                     }
@@ -1027,7 +1429,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             append(configured)
             if (api.isConfigured) {
                 append("\nRemote endpoint: ")
-                append(api.baseUrl)
+                append(RemoteErrorPolicy.redactUrl(api.baseUrl))
             }
             status.lastError?.let {
                 append("\nLast local error: ")

@@ -46,8 +46,43 @@ data class ChatSession(
     val title: String = "New session",
     val messages: List<ChatMessage> = emptyList(),
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val incognito: Boolean = false
 )
+
+object IncognitoPolicy {
+    const val GENERATION_FAILED = "generation failed"
+    const val REMOTE_GENERATION_FAILED = "Remote API request failed"
+    const val LOCAL_INFERENCE_FAILED = "Local model inference failed."
+
+    private const val REMOTE_PARSE_FAILED = "Remote API response could not be parsed."
+    private const val REMOTE_REQUEST_FAILED = "Remote API request failed"
+    private val remoteHttpFailure = Regex("^Remote API request failed \\(HTTP \\d+\\)\\.$")
+
+    fun allowsLocalPersistence(session: ChatSession?): Boolean = session != null && !session.incognito
+    fun allowsTelemetry(session: ChatSession?): Boolean = session != null && !session.incognito
+    fun shouldDiscardOnClear(session: ChatSession?): Boolean = session?.incognito == true
+
+    fun sanitizeGenerationFailure(
+        session: ChatSession?,
+        rawMessage: String?,
+        remote: Boolean
+    ): String {
+        if (session?.incognito == true) {
+            return if (remote) REMOTE_GENERATION_FAILED else GENERATION_FAILED
+        }
+
+        val candidate = rawMessage?.trim()?.takeIf { it.isNotBlank() }
+        return when {
+            remote && candidate == REMOTE_PARSE_FAILED -> candidate
+            remote && candidate == REMOTE_REQUEST_FAILED -> candidate
+            remote && candidate?.matches(remoteHttpFailure) == true -> candidate
+            remote -> REMOTE_GENERATION_FAILED
+            candidate == LOCAL_INFERENCE_FAILED -> candidate
+            else -> GENERATION_FAILED
+        }
+    }
+}
 
 data class ModelStatus(
     val configuredPath: String = "",

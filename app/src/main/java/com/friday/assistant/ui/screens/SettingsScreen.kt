@@ -833,6 +833,7 @@ private fun formatDiagnostics(d: DiagnosticsInfo): String = buildString {
     d.modelLoadMs?.let { appendLine("Last model load: $it ms") }
     d.lastGenerationMs?.let { appendLine("Last generation: $it ms") }
     d.lastGenerationError?.let { appendLine("Last error: $it") }
+    d.lastPersistenceError?.let { appendLine("Last persistence error: $it") }
     appendLine("Sessions: ${d.sessionCount} (${d.messageCount} messages)")
     appendLine("TTS: ${if (d.ttsReady) "ready" else "unavailable"}")
 }

@@ -2,6 +2,7 @@ package com.friday.assistant.ai
 
 import android.content.Context
 import android.util.Log
+import com.friday.assistant.data.IncognitoPolicy
 import com.friday.assistant.data.MemoryContext
 import com.friday.assistant.data.ModelStatus
 import com.google.ai.edge.litertlm.Backend
@@ -61,7 +62,7 @@ class LiteRtLmService(private val appContext: Context) {
                     statusText = "Model ready (${file.name})"
                 )
             }.onFailure {
-                Log.w("FRIDAY", "MODEL: load failed: ${it.message}")
+                Log.w("FRIDAY", "MODEL: load failed: ${safeFailureType(it)}")
                 closeInternal()
             }
         }
@@ -77,13 +78,18 @@ class LiteRtLmService(private val appContext: Context) {
             ?: run { close(IllegalStateException("No local model is loaded. Add a .litertlm model in Settings and load it.")); return@callbackFlow }
         activeGenerations.incrementAndGet()
         var generationCounted = true
-        val completed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val flowClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val nativeTerminal = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun releaseGenerationSlot() {
+            if (generationCounted) {
+                generationCounted = false
+                activeGenerations.updateAndGet { current -> if (current > 0) current - 1 else 0 }
+            }
+        }
+
         fun complete(err: Throwable? = null) {
-            if (completed.compareAndSet(false, true)) {
-                if (generationCounted) {
-                    generationCounted = false
-                    activeGenerations.updateAndGet { current -> if (current > 0) current - 1 else 0 }
-                }
+            if (flowClosed.compareAndSet(false, true)) {
                 if (err != null) close(err) else close()
             }
         }
@@ -100,8 +106,28 @@ class LiteRtLmService(private val appContext: Context) {
                 )
             )
         } catch (e: Exception) {
-            complete(e)
+            Log.w("FRIDAY", "GEN: conversation failed: ${safeFailureType(e)}")
+            releaseGenerationSlot()
+            complete(sanitizedInferenceFailure(e))
             return@callbackFlow
+        }
+
+        val lifecycle = NativeGenerationLifecycle(
+            cancelNativeGeneration = {
+                runCatching { conv.cancelProcess() }
+                    .onFailure { Log.w("FRIDAY", "GEN: native cancel failed: ${safeFailureType(it)}") }
+            },
+            closeNativeConversation = {
+                runCatching { conv.close() }
+                    .onFailure { Log.w("FRIDAY", "GEN: native close failed: ${safeFailureType(it)}") }
+            }
+        )
+
+        fun finishNativeGeneration() {
+            if (nativeTerminal.compareAndSet(false, true)) {
+                lifecycle.terminate()
+                releaseGenerationSlot()
+            }
         }
 
         val userPrompt = prompt.trim().ifBlank { prompt }
@@ -113,7 +139,7 @@ class LiteRtLmService(private val appContext: Context) {
                 userPrompt,
                 object : MessageCallback {
                     override fun onMessage(message: Message) {
-                        if (completed.get()) return
+                        if (flowClosed.get() || nativeTerminal.get()) return
                         val chunk = message.toString()
                         if (chunk.isNotEmpty()) {
                             buffer.append(chunk)
@@ -123,31 +149,34 @@ class LiteRtLmService(private val appContext: Context) {
                     }
 
                     override fun onDone() {
-                        if (completed.get()) return
+                        if (nativeTerminal.get()) return
                         val text = sanitizeLocalOutput(buffer.toString(), streaming = false).ifBlank { "(empty response)" }
                         Log.i("FRIDAY", "GEN: model done ${text.length} chars in ${System.currentTimeMillis() - genStart} ms")
                         trySend(text)
+                        finishNativeGeneration()
                         complete()
                     }
 
-                    override fun onError(t: Throwable) {
-                        if (completed.get()) return
-                        Log.w("FRIDAY", "GEN: model error: ${t.message}")
-                        complete(t)
+                    override fun onError(throwable: Throwable) {
+                        if (nativeTerminal.get()) return
+                        Log.w("FRIDAY", "GEN: model error: ${safeFailureType(throwable)}")
+                        finishNativeGeneration()
+                        complete(sanitizedInferenceFailure(throwable))
                     }
                 }
             )
         } catch (e: Throwable) {
-            Log.w("FRIDAY", "GEN: send failed: ${e.message}")
-            complete(e)
+            Log.w("FRIDAY", "GEN: send failed: ${safeFailureType(e)}")
+            finishNativeGeneration()
+            complete(sanitizedInferenceFailure(e))
         }
 
         awaitClose {
-            runCatching { conv.close() }
-            // if cancelled/closed before callback completion, ensure we release the generation slot
-            if (completed.compareAndSet(false, true) && generationCounted) {
-                generationCounted = false
-                activeGenerations.updateAndGet { current -> if (current > 0) current - 1 else 0 }
+            flowClosed.set(true)
+            if (nativeTerminal.get()) {
+                lifecycle.terminate()
+            } else {
+                lifecycle.cancel()
             }
         }
     }.flowOn(Dispatchers.IO)
@@ -227,6 +256,15 @@ class LiteRtLmService(private val appContext: Context) {
     )
 
     companion object {
+        internal const val LOCAL_INFERENCE_FAILURE_MESSAGE = IncognitoPolicy.LOCAL_INFERENCE_FAILED
+
+        @Suppress("UNUSED_PARAMETER")
+        internal fun sanitizedInferenceFailure(throwable: Throwable): IllegalStateException =
+            IllegalStateException(LOCAL_INFERENCE_FAILURE_MESSAGE)
+
+        internal fun safeFailureType(throwable: Throwable): String =
+            throwable.javaClass.simpleName.ifBlank { throwable.javaClass.name }
+
         private const val BUNDLED_ASSET_DIR = "models"
         private const val COPY_PROGRESS_INTERVAL_BYTES = 4L * 1024L * 1024L
         private const val FREE_SPACE_MARGIN_BYTES = 64L * 1024L * 1024L
@@ -296,7 +334,7 @@ class LiteRtLmService(private val appContext: Context) {
             try {
                 onProgress(progress)
             } catch (t: Throwable) {
-                Log.w("FRIDAY", "MODEL: progress callback failed for ${progress.fileName}: ${t.message}")
+                Log.w("FRIDAY", "MODEL: progress callback failed for ${progress.fileName}: ${safeFailureType(t)}")
             }
         }
 
@@ -448,7 +486,9 @@ class LiteRtLmService(private val appContext: Context) {
                         throw e
                     } catch (e: Exception) {
                         runCatching { tmp.delete() }
-                        throw java.io.IOException("Failed to prepare bundled model $bundledName: ${e.message}", e)
+                        throw java.io.IOException(
+                            "Failed to prepare bundled model $bundledName (${safeFailureType(e)})."
+                        )
                     }
                 }
             }

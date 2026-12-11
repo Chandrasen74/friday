@@ -178,7 +178,7 @@ internal fun ChatsStorageScreen(
                 ObsidianSurface(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            "Chats are saved locally on device (durable app storage) and restored on launch.",
+                            "Normal chats are saved locally on device (durable app storage) and restored on launch. Incognito chats are not saved.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
