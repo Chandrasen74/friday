@@ -207,4 +207,40 @@ class EndpointSecurityTest {
         assertEquals(boundOrigin, unparseable.apiKeyOrigin)
         assertNull(unparseable.message)
     }
+
+    @Test
+    fun credentialBinding_unboundKeyIsClearedWhenEndpointBecomesValid() {
+        // Key entered while the endpoint was blank or invalid: no bound origin.
+        val presetSwitch = CredentialBinding.onEndpointChanged(
+            currentKey = dummyKey,
+            currentBoundOrigin = "",
+            newUrl = "https://api.openai.com/v1"
+        )
+        assertEquals("", presetSwitch.apiKey)
+        assertEquals("", presetSwitch.apiKeyOrigin)
+        assertEquals(
+            "Endpoint origin changed. The saved API key was cleared. Re-enter the API key for the new host.",
+            presetSwitch.message
+        )
+
+        // While the new endpoint is still blank or unparseable the key is not
+        // sent anywhere, so it may remain in the field unbound.
+        val stillInvalid = CredentialBinding.onEndpointChanged(
+            currentKey = dummyKey,
+            currentBoundOrigin = "",
+            newUrl = "not a URL"
+        )
+        assertEquals(dummyKey, stillInvalid.apiKey)
+        assertEquals("", stillInvalid.apiKeyOrigin)
+        assertNull(stillInvalid.message)
+
+        val stillBlank = CredentialBinding.onEndpointChanged(
+            currentKey = dummyKey,
+            currentBoundOrigin = "",
+            newUrl = ""
+        )
+        assertEquals(dummyKey, stillBlank.apiKey)
+        assertEquals("", stillBlank.apiKeyOrigin)
+        assertNull(stillBlank.message)
+    }
 }

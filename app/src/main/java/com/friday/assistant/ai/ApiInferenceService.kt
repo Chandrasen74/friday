@@ -3,6 +3,8 @@
 import android.content.Context
 import android.util.Log
 import com.friday.assistant.data.ApiEndpointConfig
+import com.friday.assistant.data.ApiProviderCatalog
+import com.friday.assistant.data.ApiThinkingSupport
 import com.friday.assistant.data.ChatMessage
 import com.friday.assistant.data.ChatRole
 import com.friday.assistant.data.MemoryContext
@@ -21,31 +23,14 @@ import java.net.URI
 import java.net.URL
 
 class ApiInferenceService(private val appContext: Context) {
-    private val prefs = appContext.getSharedPreferences("friday_api", Context.MODE_PRIVATE)
+    private val configStore = ApiConfigStore(
+        appContext.getSharedPreferences("friday_api", Context.MODE_PRIVATE)
+    )
 
-    fun loadConfig(): ApiEndpointConfig {
-        val baseUrl = prefs.getString("base_url", "") ?: ""
-        val apiKey = prefs.getString("api_key", "") ?: ""
-        val model = prefs.getString("model", "") ?: ""
-        val storedOrigin = prefs.getString("api_key_origin", "") ?: ""
-        return ApiEndpointConfig(
-            baseUrl = baseUrl,
-            apiKey = apiKey,
-            model = model,
-            apiKeyOrigin = CredentialBinding.bindOrigin(baseUrl, apiKey, storedOrigin)
-        )
-    }
+    fun loadConfig(): ApiEndpointConfig = configStore.loadConfig()
 
     fun saveConfig(config: ApiEndpointConfig) {
-        prefs.edit()
-            .putString("base_url", config.baseUrl.trim())
-            .putString("api_key", config.apiKey.trim())
-            .putString("model", config.model.trim())
-            .putString(
-                "api_key_origin",
-                CredentialBinding.bindOrigin(config.baseUrl, config.apiKey, config.apiKeyOrigin)
-            )
-            .apply()
+        configStore.saveConfig(config)
     }
 
     suspend fun testEndpoint(config: ApiEndpointConfig): String = withContext(Dispatchers.IO) {
@@ -78,9 +63,11 @@ class ApiInferenceService(private val appContext: Context) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "application/json")
-                if (config.apiKey.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer ${config.apiKey.trim()}")
-                    setRequestProperty("x-api-key", config.apiKey.trim())
+                if (isAnthropicMessagesEndpoint(endpoint)) {
+                    setRequestProperty("anthropic-version", "2023-06-01")
+                }
+                apiKeyHeader(endpoint, config.apiKey)?.let { (name, value) ->
+                    setRequestProperty(name, value)
                 }
             }
             conn = connection
@@ -154,6 +141,22 @@ class ApiInferenceService(private val appContext: Context) {
                 ?: endpoint.substringBefore('?').substringBefore('#')
         }
 
+        private fun isAnthropicMessagesEndpoint(endpoint: String): Boolean =
+            endpointPath(endpoint).trimEnd('/').lowercase().endsWith("/v1/messages")
+
+        // Anthropic Messages endpoints authenticate with x-api-key; every
+        // other endpoint uses Authorization Bearer. Never send both, so the
+        // key is not disclosed under a second header to non-Anthropic hosts.
+        internal fun apiKeyHeader(endpoint: String, apiKey: String): Pair<String, String>? {
+            val trimmed = apiKey.trim()
+            if (trimmed.isBlank()) return null
+            return if (isAnthropicMessagesEndpoint(endpoint)) {
+                "x-api-key" to trimmed
+            } else {
+                "Authorization" to "Bearer $trimmed"
+            }
+        }
+
         internal fun buildRequestBody(
             endpoint: String,
             prompt: String,
@@ -165,7 +168,7 @@ class ApiInferenceService(private val appContext: Context) {
             val lower = endpointPath(endpoint).lowercase()
             val filteredHistory = history.filter { it.role == ChatRole.USER || it.role == ChatRole.ASSISTANT }.takeLast(12)
             val system = buildSystemText(systemPrompt, memories)
-            return when {
+            val body = when {
                 lower.endsWith("/api/generate") -> JSONObject().apply {
                     if (config.model.isNotBlank()) put("model", config.model.trim())
                     put("prompt", buildPromptTranscript(prompt, filteredHistory, system))
@@ -188,11 +191,65 @@ class ApiInferenceService(private val appContext: Context) {
                     msgs.put(JSONObject().put("role", "user").put("content", prompt))
                     put("messages", msgs)
                 }
-                else -> JSONObject().apply {
+                lower.endsWith("/chat/completions") -> buildChatCompletionsBody(config, prompt, filteredHistory, system)
+                lower.endsWith("/completions") -> JSONObject().apply {
                     if (config.model.isNotBlank()) put("model", config.model.trim())
-                    put("messages", buildMessagesJson(prompt, filteredHistory, system))
+                    put("prompt", buildPromptTranscript(prompt, filteredHistory, system))
                     put("stream", false)
                     put("temperature", 0.3)
+                }
+                lower.endsWith("/responses") -> JSONObject().apply {
+                    if (config.model.isNotBlank()) put("model", config.model.trim())
+                    put("instructions", system)
+                    put("input", buildPromptTranscript(prompt, filteredHistory, system))
+                    put("stream", false)
+                }
+                else -> buildChatCompletionsBody(config, prompt, filteredHistory, system)
+            }
+            applySupportedThinking(lower, config, body)
+            return body
+        }
+
+        private fun buildChatCompletionsBody(
+            config: ApiEndpointConfig,
+            prompt: String,
+            filteredHistory: List<ChatMessage>,
+            system: String
+        ): JSONObject = JSONObject().apply {
+            if (config.model.isNotBlank()) put("model", config.model.trim())
+            put("messages", buildMessagesJson(prompt = prompt, history = filteredHistory, system = system))
+            put("stream", false)
+            put("temperature", 0.3)
+        }
+
+        private fun applySupportedThinking(
+            endpointPathLower: String,
+            config: ApiEndpointConfig,
+            body: JSONObject
+        ) {
+            if (!config.thinkingEnabled) return
+            val support = ApiProviderCatalog.thinkingSupport(
+                providerId = config.providerId,
+                baseUrl = config.baseUrl,
+                model = config.model
+            )
+            when (support) {
+                ApiThinkingSupport.NONE -> Unit
+                ApiThinkingSupport.OLLAMA_THINK -> {
+                    if (endpointPathLower.endsWith("/api/chat")) body.put("think", true)
+                }
+                ApiThinkingSupport.NVIDIA_REASONING_EFFORT,
+                ApiThinkingSupport.OPENAI_REASONING_EFFORT,
+                ApiThinkingSupport.GROQ_REASONING_EFFORT,
+                ApiThinkingSupport.GEMINI_REASONING_EFFORT -> {
+                    if (endpointPathLower.endsWith("/chat/completions")) {
+                        body.put("reasoning_effort", "medium")
+                    }
+                }
+                ApiThinkingSupport.OPENROUTER_REASONING -> {
+                    if (endpointPathLower.endsWith("/chat/completions")) {
+                        body.put("reasoning", JSONObject().put("effort", "medium"))
+                    }
                 }
             }
         }
@@ -248,6 +305,7 @@ class ApiInferenceService(private val appContext: Context) {
                 lowerPath.endsWith("/v1/messages") -> path
                 lowerPath.endsWith("/completions") -> path
                 lowerPath.endsWith("/responses") -> path
+                lowerPath.endsWith("/v1beta/openai") -> "$path/chat/completions"
                 lowerPath.endsWith("/v1") -> "$path/chat/completions"
                 path.isNotEmpty() -> path
                 else -> "/v1/chat/completions"

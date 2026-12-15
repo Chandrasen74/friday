@@ -28,42 +28,137 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * Serializes local-load intent claims, invalidations, and the currency
+ * check plus engine assignment at the end of a load behind one lock.
+ * [assignIfCurrent] runs its check and [assign] atomically with respect to
+ * [claim] and [invalidate], so an invalidation cannot land between the
+ * check and the assignment. Callers close a discarded engine outside the
+ * lock: once the decision is made the load is stale for good, because the
+ * generation only increases.
+ */
+internal class LoadIntentGate {
+    private val lock = Any()
+    private var generation = 0L
+
+    fun claim(): Long = synchronized(lock) { ++generation }
+
+    fun invalidate() {
+        synchronized(lock) { ++generation }
+    }
+
+    fun current(): Long = synchronized(lock) { generation }
+
+    // Brief gate-only recheck for callers that already hold the service
+    // mutex: a request superseded while it waited for the mutex fails this
+    // check before it can close or replace a newer request's engine.
+    fun isCurrent(requestIntent: Long): Boolean =
+        synchronized(lock) { LiteRtLmService.isCurrentLoadIntent(generation, requestIntent) }
+
+    fun assignIfCurrent(requestIntent: Long, assign: () -> Unit): Boolean =
+        synchronized(lock) {
+            if (LiteRtLmService.isCurrentLoadIntent(generation, requestIntent)) {
+                assign()
+                true
+            } else {
+                false
+            }
+        }
+}
+
 class LiteRtLmService(private val appContext: Context) {
     private val mutex = Mutex()
     private var engine: Engine? = null
     private var loadedPath: String? = null
     private val activeGenerations = AtomicInteger(0)
 
-    suspend fun loadModel(modelPath: String, useGpu: Boolean = false): Result<ModelStatus> = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            runCatching {
-                require(activeGenerations.get() == 0) { "Cannot load model while generation is in progress. Stop generation first." }
-                closeInternal()
-                val file = File(modelPath)
-                require(file.exists() && file.isFile) { "Model file not found: $modelPath" }
-                require(file.extension.equals("litertlm", ignoreCase = true)) { "Expected a .litertlm model file." }
+    // Latest local-load intent known to the service. Engine.initialize()
+    // blocks and cannot be cancelled, so a superseded load may only finish
+    // initializing after the UI has already moved on (remote mode, a newer
+    // load, or unload). Each load and unload claims a new intent before
+    // waiting for the mutex, and the ViewModel bumps the intent when it
+    // supersedes a pending load. A load may assign its new engine only
+    // while its intent is still the latest one; otherwise the initialized
+    // engine is closed and discarded instead of assigned. Claims,
+    // invalidations, the currency check, and the assignment all go through
+    // loadIntentGate, so the check and assignment are atomic with respect
+    // to invalidation (lock order here is mutex, then gate; the gate lock
+    // is never held while taking the mutex). A load or unload must also
+    // recheck its intent after acquiring the mutex and before closing the
+    // assigned engine, because a newer request may have claimed, loaded,
+    // and released the mutex while this request was still waiting for it.
+    private val loadIntentGate = LoadIntentGate()
 
-                Log.i("FRIDAY", "MODEL: loading ${file.name} (${file.length() / (1024 * 1024)} MB) gpu=$useGpu")
-                val t0 = System.currentTimeMillis()
-                val config = EngineConfig(
-                    modelPath = file.absolutePath,
-                    backend = if (useGpu) Backend.GPU() else Backend.CPU(),
-                    cacheDir = appContext.cacheDir.absolutePath
+    private fun claimLoadIntent(): Long = loadIntentGate.claim()
+
+    internal fun invalidatePendingLoad() {
+        loadIntentGate.invalidate()
+    }
+
+    suspend fun loadModel(modelPath: String, useGpu: Boolean = false): Result<ModelStatus> {
+        val requestIntent = claimLoadIntent()
+        return mutex.withLock {
+            // Recheck before any destructive step: this request may have
+            // been superseded while waiting for the mutex, and the engine
+            // now assigned may belong to the newer request. A stale load
+            // must neither close that engine nor create its own.
+            if (!loadIntentGate.isCurrent(requestIntent)) {
+                return@withLock Result.failure<ModelStatus>(
+                    IllegalStateException("Local model load superseded.")
                 )
-                val newEngine = Engine(config)
-                newEngine.initialize()
-                engine = newEngine
-                loadedPath = file.absolutePath
-                Log.i("FRIDAY", "MODEL: loaded ${file.name} in ${System.currentTimeMillis() - t0} ms")
-                ModelStatus(
-                    configuredPath = modelPath,
-                    resolvedPath = file.absolutePath,
-                    isReady = true,
-                    statusText = "Model ready (${file.name})"
-                )
-            }.onFailure {
-                Log.w("FRIDAY", "MODEL: load failed: ${safeFailureType(it)}")
-                closeInternal()
+            }
+            withContext(Dispatchers.IO) {
+                if (loadBlockedByActiveGeneration(activeGenerations.get())) {
+                    // A generation reserved the engine under the mutex, so
+                    // this load must fail without closing the engine in use.
+                    return@withContext Result.failure<ModelStatus>(
+                        IllegalStateException("Cannot load model while generation is in progress. Stop generation first.")
+                    )
+                }
+                // Tracks the not-yet-assigned engine so a failed
+                // initialize() still closes the partially created engine
+                // instead of leaking it. Cleared once the engine is
+                // assigned to the service or discarded as stale.
+                var pendingEngine: Engine? = null
+                runCatching {
+                    closeInternal()
+                    val file = File(modelPath)
+                    require(file.exists() && file.isFile) { "Model file not found: $modelPath" }
+                    require(file.extension.equals("litertlm", ignoreCase = true)) { "Expected a .litertlm model file." }
+
+                    Log.i("FRIDAY", "MODEL: loading ${file.name} (${file.length() / (1024 * 1024)} MB) gpu=$useGpu")
+                    val t0 = System.currentTimeMillis()
+                    val config = EngineConfig(
+                        modelPath = file.absolutePath,
+                        backend = if (useGpu) Backend.GPU() else Backend.CPU(),
+                        cacheDir = appContext.cacheDir.absolutePath
+                    )
+                    val newEngine = Engine(config)
+                    pendingEngine = newEngine
+                    newEngine.initialize()
+                    val assigned = loadIntentGate.assignIfCurrent(requestIntent) {
+                        engine = newEngine
+                        loadedPath = file.absolutePath
+                    }
+                    if (!assigned) {
+                        pendingEngine = null
+                        runCatching { newEngine.close() }
+                        throw IllegalStateException("Local model load superseded.")
+                    }
+                    pendingEngine = null
+                    Log.i("FRIDAY", "MODEL: loaded ${file.name} in ${System.currentTimeMillis() - t0} ms")
+                    ModelStatus(
+                        configuredPath = modelPath,
+                        resolvedPath = file.absolutePath,
+                        isReady = true,
+                        statusText = "Model ready (${file.name})"
+                    )
+                }.onFailure {
+                    Log.w("FRIDAY", "MODEL: load failed: ${safeFailureType(it)}")
+                    runCatching { pendingEngine?.close() }
+                    pendingEngine = null
+                    closeInternal()
+                }
             }
         }
     }
@@ -74,9 +169,17 @@ class LiteRtLmService(private val appContext: Context) {
         systemPrompt: String = com.friday.assistant.data.PersonaConfig.DEFAULT_PERSONA_PROMPT,
         memories: List<String> = emptyList()
     ): Flow<String> = callbackFlow {
-        val eng = mutex.withLock { engine }
-            ?: run { close(IllegalStateException("No local model is loaded. Add a .litertlm model in Settings and load it.")); return@callbackFlow }
-        activeGenerations.incrementAndGet()
+        // Reserve the generation slot inside the same mutex hold that reads
+        // the engine. loadModel checks the counter under the mutex, so
+        // reserving here closes the gap where a load could pass its check
+        // and close the engine before the increment became visible.
+        val eng = mutex.withLock {
+            val currentEngine = engine
+            if (currentEngine != null) {
+                activeGenerations.incrementAndGet()
+            }
+            currentEngine
+        } ?: run { close(IllegalStateException("No local model is loaded. Add a .litertlm model in Settings and load it.")); return@callbackFlow }
         var generationCounted = true
         val flowClosed = java.util.concurrent.atomic.AtomicBoolean(false)
         val nativeTerminal = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -181,11 +284,24 @@ class LiteRtLmService(private val appContext: Context) {
         }
     }.flowOn(Dispatchers.IO)
 
-    suspend fun unload(): ModelStatus = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            if (activeGenerations.get() > 0) error("Cannot unload while generation is in progress. Stop generation first.")
-            closeInternal()
-            ModelStatus(statusText = "No local model loaded")
+    suspend fun unload(): ModelStatus {
+        // Claim the latest intent before waiting for the mutex so any load
+        // still initializing discards its engine instead of assigning it
+        // after this unload has run.
+        val requestIntent = claimLoadIntent()
+        return mutex.withLock {
+            // Recheck before closing anything: this unload may have been
+            // superseded while waiting for the mutex, in which case the
+            // newer intent owns the assigned engine state. Abort as a
+            // no-op and report that state instead of closing its engine.
+            if (!loadIntentGate.isCurrent(requestIntent)) {
+                return@withLock currentStatus()
+            }
+            withContext(Dispatchers.IO) {
+                if (activeGenerations.get() > 0) error("Cannot unload while generation is in progress. Stop generation first.")
+                closeInternal()
+                ModelStatus(statusText = "No local model loaded")
+            }
         }
     }
 
@@ -264,6 +380,12 @@ class LiteRtLmService(private val appContext: Context) {
 
         internal fun safeFailureType(throwable: Throwable): String =
             throwable.javaClass.simpleName.ifBlank { throwable.javaClass.name }
+
+        internal fun isCurrentLoadIntent(currentIntent: Long, requestIntent: Long): Boolean =
+            requestIntent != 0L && currentIntent == requestIntent
+
+        internal fun loadBlockedByActiveGeneration(activeGenerations: Int): Boolean =
+            activeGenerations > 0
 
         private const val BUNDLED_ASSET_DIR = "models"
         private const val COPY_PROGRESS_INTERVAL_BYTES = 4L * 1024L * 1024L

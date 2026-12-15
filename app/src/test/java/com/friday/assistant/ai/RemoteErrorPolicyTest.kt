@@ -149,9 +149,19 @@ class RemoteErrorPolicyTest {
     }
 
     @Test
-    fun fatalTopLevelMessageAndMsgAreRejectedAlongsidePartialContent() {
+    fun topLevelMessageAndMsgStayNonFatalWhenRecognizedContentIsPresent() {
         listOf("message", "msg").forEach { field ->
             val body = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}],\"$field\":\"server error occurred\"}"
+
+            assertFalse(field, RemoteErrorPolicy.isErrorShapedResponse(body))
+            RemoteErrorPolicy.requireSuccessfulResponse(body)
+        }
+    }
+
+    @Test
+    fun topLevelMessageAndMsgAreFatalWithoutRecognizedContent() {
+        listOf("message", "msg").forEach { field ->
+            val body = "{\"$field\":\"server error occurred\"}"
 
             assertTrue(field, RemoteErrorPolicy.isErrorShapedResponse(body))
             val error = assertThrows(IllegalStateException::class.java) {

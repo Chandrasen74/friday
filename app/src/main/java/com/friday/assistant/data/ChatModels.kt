@@ -102,7 +102,9 @@ data class ApiEndpointConfig(
     val baseUrl: String = "",
     val apiKey: String = "",
     val model: String = "",
-    val apiKeyOrigin: String = ""
+    val apiKeyOrigin: String = "",
+    val providerId: ApiProviderId = ApiProviderId.CUSTOM,
+    val thinkingEnabled: Boolean = false
 ) {
     val isConfigured: Boolean get() = baseUrl.isNotBlank()
 }

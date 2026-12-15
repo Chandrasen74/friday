@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/Chandrasen74/friday/releases/tag/v0.10.1"><img src="https://img.shields.io/github/v/release/Chandrasen74/friday?label=release" alt="Release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-All%20Rights%20Reserved-lightgrey" alt="License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/platform-Android%208.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white" alt="Android 8.0+" />
 </p>
 
@@ -35,15 +35,15 @@ F.R.I.D.A.Y is an on-device-first personal assistant for Android inspired by Ton
 
 ## Screenshots
 
-F.R.I.D.A.Y v0.10.1, captured from the release APK on an Android 14 (API 34) emulator at 1080x2400. Sample conversations and replies use synthetic test content.
+F.R.I.D.A.Y v0.10.1 on an Android 14 (API 34) emulator. The system status and navigation bars are cropped out, and the images are shown at 270 px wide. Sample conversations and replies use synthetic test content.
 
 | Chat | Navigation drawer | Conversation search |
 | --- | --- | --- |
-| <img src="screenshots/chat-v0.10.1.png" width="240" alt="F.R.I.D.A.Y chat with a synthetic assistant reply" /> | <img src="screenshots/drawer-v0.10.1.png" width="240" alt="F.R.I.D.A.Y navigation drawer with incognito, search, templates, and settings" /> | <img src="screenshots/conversation-search-v0.10.1.png" width="240" alt="F.R.I.D.A.Y conversation search results" /> |
+| <img src="screenshots/chat-v0.10.1.png" width="270" alt="F.R.I.D.A.Y chat with a synthetic assistant reply" /> | <img src="screenshots/drawer-v0.10.1.png" width="270" alt="F.R.I.D.A.Y navigation drawer with incognito, search, templates, and settings" /> | <img src="screenshots/conversation-search-v0.10.1.png" width="270" alt="F.R.I.D.A.Y conversation search results" /> |
 
 | Chat templates | Settings | Storage and diagnostics |
 | --- | --- | --- |
-| <img src="screenshots/chat-templates-v0.10.1.png" width="240" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.10.1.png" width="240" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-storage-v0.10.1.png" width="240" alt="F.R.I.D.A.Y voice, memory, storage, and diagnostics settings" /> |
+| <img src="screenshots/chat-templates-v0.10.1.png" width="270" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.10.1.png" width="270" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-storage-v0.10.1.png" width="270" alt="F.R.I.D.A.Y voice, memory, storage, and diagnostics settings" /> |
 
 ## Features
 
@@ -145,10 +145,14 @@ Updated: 2026-11-25
 - Remote API mode can be used for higher-quality responses by configuring a compatible endpoint.
 - API credentials/config are stored in app preferences (API prefs excluded from Android backup rules); treat device security accordingly.
 
+## Privacy and security
+
+See [PRIVACY.md](PRIVACY.md) for what stays on device, what Android backup includes, and what Remote API mode sends to your configured provider. See [SECURITY.md](SECURITY.md) for supported versions and private vulnerability reporting. Third party libraries and bundled models are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## License
 
-All Rights Reserved
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
 
-Copyright (c) 2026 Chandrasen. All rights reserved.
+Copyright (c) 2026 Chandrasen.
 
-See [LICENSE](LICENSE).
+Bundled model weights remain under their upstream licenses (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

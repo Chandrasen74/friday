@@ -26,16 +26,25 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,15 +52,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -60,16 +73,26 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import com.friday.assistant.data.ApiProviderCatalog
+import com.friday.assistant.data.ApiProviderId
+import com.friday.assistant.data.ApiThinkingSupport
 import com.friday.assistant.data.InferenceMode
 import com.friday.assistant.data.ModelStatus
 import com.friday.assistant.ui.ChatUiState
 import com.friday.assistant.ui.DiagnosticsInfo
 import com.friday.assistant.ui.components.ObsidianSurface
+import com.friday.assistant.ui.components.ProviderLogo
 import com.friday.assistant.ui.theme.CyanBorderGlow
 import com.friday.assistant.ui.theme.FridayDisplayFont
 import com.friday.assistant.ui.theme.FridayMotion
@@ -112,6 +135,8 @@ internal fun SettingsScreen(
     onApiBaseUrlChange: (String) -> Unit,
     onApiKeyChange: (String) -> Unit,
     onApiModelChange: (String) -> Unit,
+    onApiProviderSelect: (ApiProviderId) -> Unit,
+    onApiThinkingChange: (Boolean) -> Unit,
     onSpeakRepliesChange: (Boolean) -> Unit,
     onTestApi: () -> Unit,
     onRefreshModels: () -> Unit,
@@ -205,6 +230,8 @@ internal fun SettingsScreen(
                     onApiBaseUrlChange = onApiBaseUrlChange,
                     onApiKeyChange = onApiKeyChange,
                     onApiModelChange = onApiModelChange,
+                    onApiProviderSelect = onApiProviderSelect,
+                    onApiThinkingChange = onApiThinkingChange,
                     onSpeakRepliesChange = onSpeakRepliesChange,
                     onTestApi = onTestApi,
                     onRefreshModels = onRefreshModels
@@ -252,13 +279,17 @@ private fun SettingsMainPage(
     onApiBaseUrlChange: (String) -> Unit,
     onApiKeyChange: (String) -> Unit,
     onApiModelChange: (String) -> Unit,
+    onApiProviderSelect: (ApiProviderId) -> Unit,
+    onApiThinkingChange: (Boolean) -> Unit,
     onSpeakRepliesChange: (Boolean) -> Unit,
     onTestApi: () -> Unit,
     onRefreshModels: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    var advancedEndpointExpanded by rememberSaveable { mutableStateOf(false) }
     Scaffold(
+        modifier = Modifier.imePadding(),
         containerColor = ObsidianVoid,
         topBar = {
             SettingsTopBar(title = "SETTINGS", onBack = onBack)
@@ -299,31 +330,129 @@ private fun SettingsMainPage(
                         if (state.inferenceMode == InferenceMode.REMOTE_API) {
                             Spacer(Modifier.height(16.dp))
                             Text(
-                                "Remote API endpoint",
+                                "Provider",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = TextPrimary
                             )
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "Flexible endpoints: OpenAI-compatible (/v1/chat/completions), Ollama (/api/chat, /api/generate), or a full custom URL. Base hosts auto-resolve to /v1/chat/completions. API key/model optional depending on provider. The endpoint must use https://, and cleartext http:// is rejected because the API key and chat context are sent.",
+                                "Choose a preset, then add its API key. The endpoint and default model are filled automatically.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
                             Spacer(Modifier.height(10.dp))
-                            SettingsTextField("Endpoint URL", state.apiConfig.baseUrl, "https://api.example.com/v1", onApiBaseUrlChange, singleLine = true)
+                            ProviderPresetGrid(
+                                selectedProviderId = state.apiConfig.providerId,
+                                onProviderSelect = onApiProviderSelect
+                            )
                             Spacer(Modifier.height(10.dp))
-                            SettingsTextField("API key (optional)", state.apiConfig.apiKey, "sk-...", onApiKeyChange, masked = true, singleLine = true)
+                            Text(
+                                text = state.selectedApiProvider.note,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            if (state.apiConfig.providerId == ApiProviderId.CUSTOM || advancedEndpointExpanded) {
+                                SettingsTextField(
+                                    label = "Endpoint URL",
+                                    value = state.apiConfig.baseUrl,
+                                    placeholder = "https://api.example.com/v1",
+                                    onChange = onApiBaseUrlChange,
+                                    singleLine = true,
+                                    imeAction = ImeAction.Next
+                                )
+                            } else {
+                                Text(
+                                    "Endpoint URL",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TextSecondary
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = state.apiConfig.baseUrl,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = TextPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                TextButton(
+                                    onClick = { advancedEndpointExpanded = true },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Advanced endpoint", color = StarkCyanPrimary)
+                                }
+                            }
                             Spacer(Modifier.height(10.dp))
-                            SettingsTextField("Model (optional)", state.apiConfig.model, "gpt-4o-mini / model-name", onApiModelChange, singleLine = true)
+                            SettingsTextField(
+                                label = if (state.apiConfig.providerId == ApiProviderId.CUSTOM) "API key (optional)" else "API key",
+                                value = state.apiConfig.apiKey,
+                                placeholder = "Paste provider API key",
+                                onChange = onApiKeyChange,
+                                masked = true,
+                                showValueToggle = true,
+                                singleLine = true,
+                                imeAction = ImeAction.Next
+                            )
                             Spacer(Modifier.height(10.dp))
-                            val status = if (state.apiConfig.isConfigured) "Endpoint configured and will be used for chat." else "No endpoint configured. Add a URL to use Remote API."
+                            SettingsTextField(
+                                label = "Model",
+                                value = state.apiConfig.model,
+                                placeholder = "Provider default",
+                                onChange = onApiModelChange,
+                                singleLine = true,
+                                imeAction = ImeAction.Done
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            val thinkingSupport = ApiProviderCatalog.thinkingSupport(
+                                providerId = state.apiConfig.providerId,
+                                baseUrl = state.apiConfig.baseUrl,
+                                model = state.apiConfig.model
+                            )
+                            if (thinkingSupport != ApiThinkingSupport.NONE) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Thinking mode", style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
+                                        Text(
+                                            "Sends provider-native reasoning controls when enabled.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TextSecondary
+                                        )
+                                    }
+                                    Switch(
+                                        checked = state.apiConfig.thinkingEnabled,
+                                        onCheckedChange = onApiThinkingChange
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    "Thinking mode is not supported for this provider and model.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            val status = when {
+                                state.apiConfig.providerId != ApiProviderId.CUSTOM && state.apiConfig.apiKey.isBlank() ->
+                                    "API key needed for ${state.selectedApiProvider.displayName}."
+                                state.apiConfig.isConfigured -> "Endpoint configured and will be used for chat."
+                                else -> "No endpoint configured. Add a URL to use Remote API."
+                            }
                             Text(
                                 status,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (state.apiConfig.isConfigured) StarkCyanPrimary else TelemetryCrimson
+                                color = if (status.startsWith("API key needed")) TelemetryAmber else if (state.apiConfig.isConfigured) StarkCyanPrimary else TelemetryCrimson
                             )
                             Spacer(Modifier.height(8.dp))
-                            ActionButton("Test endpoint", primary = true, enabled = state.apiConfig.isConfigured) { onTestApi() }
+                            ActionButton(
+                                "Test endpoint",
+                                primary = true,
+                                enabled = state.apiConfig.isConfigured
+                            ) { onTestApi() }
                             state.apiTestMessage?.let {
                                 Spacer(Modifier.height(8.dp))
                                 Text(it, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
@@ -642,6 +771,93 @@ private fun SettingsChevronRow(
     }
 }
 
+@Composable
+private fun ProviderPresetGrid(
+    selectedProviderId: ApiProviderId,
+    onProviderSelect: (ApiProviderId) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ApiProviderCatalog.presets.chunked(2).forEach { rowPresets ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                rowPresets.forEach { preset ->
+                    ProviderPresetCard(
+                        preset = preset,
+                        selected = preset.id == selectedProviderId,
+                        onClick = { onProviderSelect(preset.id) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (rowPresets.size == 1) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProviderPresetCard(
+    preset: com.friday.assistant.data.ApiProviderPreset,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .heightIn(min = 104.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) StarkCyanPrimary.copy(alpha = 0.12f) else ObsidianSurfaceElevated)
+            .border(
+                1.dp,
+                if (selected) CyanBorderGlow else SpecularHighlightSubtle,
+                RoundedCornerShape(12.dp)
+            )
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick
+            )
+            .padding(10.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = "${preset.displayName} provider"
+                role = Role.RadioButton
+                this.selected = selected
+            },
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            ProviderLogo(logo = preset.logo, size = 32.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = preset.displayName,
+                style = MaterialTheme.typography.labelLarge,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = StarkCyanPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Text(
+            text = preset.note,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
 /** Compact glass telemetry pill for the loaded model status. */
 @Composable
 private fun ModelStatusPill(status: ModelStatus, modifier: Modifier = Modifier) {
@@ -680,6 +896,7 @@ private fun ModelStatusPill(status: ModelStatus, modifier: Modifier = Modifier) 
 internal fun ModeChip(text: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(999.dp))
             .then(
                 if (selected) {
@@ -717,11 +934,15 @@ internal fun SettingsTextField(
     onChange: (String) -> Unit,
     mono: Boolean = false,
     masked: Boolean = false,
+    showValueToggle: Boolean = false,
     singleLine: Boolean = false,
     minLines: Int = 1,
-    maxLines: Int = if (singleLine) 1 else 6
+    maxLines: Int = if (singleLine) 1 else 6,
+    imeAction: ImeAction = ImeAction.Default
 ) {
     var focused by remember { mutableStateOf(false) }
+    var revealed by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
     val borderColor by animateColorAsState(
         targetValue = if (focused) CyanBorderGlow else SpecularHighlightSubtle,
         animationSpec = tween(FridayMotion.Quick),
@@ -733,40 +954,63 @@ internal fun SettingsTextField(
         color = TextSecondary
     )
     Spacer(Modifier.height(6.dp))
-    Box(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(ObsidianSurfaceElevated)
             .border(1.dp, borderColor, RoundedCornerShape(12.dp))
-            .padding(12.dp)
+            .padding(start = 12.dp, end = if (showValueToggle) 0.dp else 12.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (value.isBlank()) {
-            Text(
-                placeholder,
-                color = TextTertiary,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = if (singleLine) 1 else 2,
-                overflow = TextOverflow.Ellipsis
+        Box(modifier = Modifier.weight(1f)) {
+            if (value.isBlank()) {
+                Text(
+                    placeholder,
+                    color = TextTertiary,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = if (singleLine) 1 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onChange,
+                singleLine = singleLine,
+                minLines = minLines,
+                maxLines = maxLines,
+                textStyle = TextStyle(
+                    color = TextPrimary,
+                    fontSize = 13.sp,
+                    fontFamily = if (mono || masked) FontFamily.Monospace else FontFamily.Default
+                ),
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(StarkCyanPrimary),
+                visualTransformation = if (masked && !revealed) PasswordVisualTransformation() else VisualTransformation.None,
+                keyboardOptions = KeyboardOptions(imeAction = imeAction),
+                keyboardActions = KeyboardActions(
+                    onNext = { focusManager.moveFocus(FocusDirection.Next) },
+                    onDone = { focusManager.clearFocus() }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused }
+                    .semantics { contentDescription = label }
             )
         }
-        BasicTextField(
-            value = value,
-            onValueChange = onChange,
-            singleLine = singleLine,
-            minLines = minLines,
-            maxLines = maxLines,
-            textStyle = TextStyle(
-                color = TextPrimary,
-                fontSize = 13.sp,
-                fontFamily = if (mono || masked) FontFamily.Monospace else FontFamily.Default
-            ),
-            cursorBrush = androidx.compose.ui.graphics.SolidColor(StarkCyanPrimary),
-            visualTransformation = if (masked) PasswordVisualTransformation() else VisualTransformation.None,
-            modifier = Modifier
-                .fillMaxWidth()
-                .onFocusChanged { focused = it.isFocused }
-        )
+        if (showValueToggle) {
+            IconButton(
+                onClick = { revealed = !revealed },
+                modifier = Modifier.size(48.dp)
+            ) {
+                Icon(
+                    imageVector = if (revealed) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    contentDescription = if (revealed) "Hide API key" else "Show API key",
+                    tint = TextSecondary
+                )
+            }
+        }
     }
 }
 
@@ -787,6 +1031,7 @@ internal fun ActionButton(text: String, primary: Boolean, enabled: Boolean, onCl
     }
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .graphicsLayer {
                 scaleX = pressScale
                 scaleY = pressScale
@@ -829,7 +1074,9 @@ private fun formatDiagnostics(d: DiagnosticsInfo): String = buildString {
     appendLine("ABI: ${d.abi}")
     appendLine("App: v${d.appVersion}")
     appendLine("Mode: ${d.inferenceMode}")
+    appendLine("Provider: ${d.providerName.ifBlank { "(none)" }}")
     appendLine("Model: ${d.modelFile.ifBlank { "(none)" }}")
+    appendLine("Thinking: ${if (d.thinkingEnabled) "enabled" else "off"}")
     d.modelLoadMs?.let { appendLine("Last model load: $it ms") }
     d.lastGenerationMs?.let { appendLine("Last generation: $it ms") }
     d.lastGenerationError?.let { appendLine("Last error: $it") }
