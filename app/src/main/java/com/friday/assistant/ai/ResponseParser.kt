@@ -448,7 +448,7 @@ object ResponseParser {
     }
 
     internal fun hasSseDataEvent(text: String): Boolean =
-        sseBlocks(text).any { block -> block.payloads.isNotEmpty() }
+        sseBlocks(text).any { block -> block.payloads.any { payload -> payload.isNotBlank() } }
 
     internal fun hasSseEventField(text: String): Boolean =
         sseBlocks(text).any { block -> block.eventName != null }

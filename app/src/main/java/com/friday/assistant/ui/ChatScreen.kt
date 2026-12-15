@@ -64,6 +64,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -81,6 +82,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Refresh
@@ -104,6 +107,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -122,6 +126,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -134,6 +140,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.SolidColor
@@ -155,6 +163,8 @@ import java.util.Locale
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.friday.assistant.R
 import com.friday.assistant.data.ApiEndpointConfig
+import com.friday.assistant.data.ApiProviderCatalog
+import com.friday.assistant.data.ApiProviderId
 import com.friday.assistant.data.ChatMessage
 import com.friday.assistant.data.ChatRole
 import com.friday.assistant.data.ChatSession
@@ -183,6 +193,8 @@ import com.friday.assistant.ui.theme.LegacyOnPrimaryDark
 import com.friday.assistant.ui.theme.ObsidianBase
 import com.friday.assistant.ui.components.ObsidianSurface
 import com.friday.assistant.ui.components.TelemetryHudSheet
+import com.friday.assistant.ui.components.ModelPickerSheet
+import com.friday.assistant.ui.components.ProviderLogo
 import com.friday.assistant.ui.components.plasmaStreamGlow
 import com.friday.assistant.ui.theme.ObsidianSurface as ObsidianSurfaceColor
 import com.friday.assistant.ui.theme.ObsidianSurfaceElevated
@@ -191,6 +203,7 @@ import com.friday.assistant.ui.theme.StarkCyanDeep
 import com.friday.assistant.ui.theme.StarkCyanMuted
 import com.friday.assistant.ui.theme.StarkCyanPrimary
 import com.friday.assistant.ui.theme.TelemetryCrimson
+import com.friday.assistant.ui.theme.TelemetryAmber
 import com.friday.assistant.ui.theme.TextPrimary
 import com.friday.assistant.ui.theme.TextSecondary
 import com.friday.assistant.ui.theme.TextTertiary
@@ -237,7 +250,10 @@ fun FridayApp(viewModel: ChatViewModel) {
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 ?.firstOrNull()
                 .orEmpty()
-            if (spoken.isNotBlank()) viewModel.onInputChange(spoken)
+            if (spoken.isNotBlank()) {
+                val existing = state.input.trimEnd()
+                viewModel.onInputChange(if (existing.isBlank()) spoken else "$existing\n$spoken")
+            }
         }
     }
     fun launchSpeechInput() {
@@ -388,7 +404,18 @@ fun FridayApp(viewModel: ChatViewModel) {
                                 },
                                 onNew = { viewModel.newSession() },
                                 onInputChange = viewModel::onInputChange,
-                                onSend = viewModel::sendMessage,
+                                onSend = {
+                                    if (state.remoteApiKeyRequired) {
+                                        Toast.makeText(
+                                            context,
+                                            "Add an API key for ${state.selectedApiProvider.displayName} in Settings before sending.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        viewModel.toggleSettings(true)
+                                    } else {
+                                        viewModel.sendMessage()
+                                    }
+                                },
                                 onStop = viewModel::stopGeneration,
                                 onRegenerate = viewModel::regenerateLastResponse,
                                 onEditMessage = viewModel::startEditMessage,
@@ -396,6 +423,14 @@ fun FridayApp(viewModel: ChatViewModel) {
                                 onSpeakMessage = viewModel::speakMessage,
                                 onLogoPositioned = { topBarLogoCenter = it },
                                 onOpenSettings = { viewModel.toggleSettings(true) },
+                                onSelectApiProvider = viewModel::selectApiProvider,
+                                onSelectApiProviderModel = viewModel::selectApiProviderModel,
+                                onAddKeyForProvider = viewModel::prepareAddKeyForProvider,
+                                onPrepareRemoteSettings = viewModel::prepareRemoteSettings,
+                                onSelectLocalMode = viewModel::selectLocalMode,
+                                onSelectLocalModel = viewModel::selectLocalModel,
+                                onApiThinkingChange = viewModel::onApiThinkingChange,
+                                onCancelEdit = viewModel::cancelEdit,
                                 onDiscardIncognito = viewModel::discardIncognitoSession,
                                 onApplyTemplate = viewModel::applyTemplate,
                                 onTemplateSearchChange = viewModel::setTemplateSearchQuery,
@@ -435,6 +470,8 @@ fun FridayApp(viewModel: ChatViewModel) {
                     onApiBaseUrlChange = viewModel::onApiBaseUrlChange,
                     onApiKeyChange = viewModel::onApiKeyChange,
                     onApiModelChange = viewModel::onApiModelChange,
+                    onApiProviderSelect = viewModel::selectApiProvider,
+                    onApiThinkingChange = viewModel::onApiThinkingChange,
                     onSpeakRepliesChange = viewModel::onSpeakRepliesChange,
                     onTestApi = viewModel::testApiEndpoint,
                     onRefreshModels = viewModel::refreshAvailableModels,
@@ -862,6 +899,7 @@ private suspend fun awaitChatListLayout(
     return ready == true
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatScreen(
     state: ChatUiState,
@@ -876,6 +914,14 @@ private fun ChatScreen(
     onSpeakMessage: (String) -> Unit,
     onLogoPositioned: (IntOffset) -> Unit,
     onOpenSettings: () -> Unit,
+    onSelectApiProvider: (ApiProviderId) -> Unit,
+    onSelectApiProviderModel: (ApiProviderId, String) -> Unit,
+    onAddKeyForProvider: (ApiProviderId) -> Unit,
+    onPrepareRemoteSettings: () -> Unit,
+    onSelectLocalMode: () -> Unit,
+    onSelectLocalModel: (String) -> Unit,
+    onApiThinkingChange: (Boolean) -> Unit,
+    onCancelEdit: () -> Unit,
     onDiscardIncognito: (String) -> Unit,
     onApplyTemplate: (String, Boolean) -> Boolean,
     onTemplateSearchChange: (String) -> Unit,
@@ -944,6 +990,61 @@ private fun ChatScreen(
     // Currently inspected generation for the Telemetry HUD sheet; null when
     // the modal is closed.
     var hudMetrics by remember { mutableStateOf<SavedGenerationMetrics?>(null) }
+    var modelPickerOpen by rememberSaveable { mutableStateOf(false) }
+    val modelSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val modelPickerScope = rememberCoroutineScope()
+    val modelKeyboardController = LocalSoftwareKeyboardController.current
+    val modelChipFocusRequester = remember { FocusRequester() }
+    fun openModelPicker() {
+        modelKeyboardController?.hide()
+        modelPickerOpen = true
+    }
+    // Local model chosen in the picker whose load has not settled yet. The
+    // picker stays open while it loads and closes only on a matching loaded
+    // model; on failure it stays open showing the failure message.
+    var pendingLocalPickerSelection by remember { mutableStateOf<String?>(null) }
+    fun closeModelPicker() {
+        pendingLocalPickerSelection = null
+        modelPickerScope.launch {
+            modelSheetState.hide()
+            modelPickerOpen = false
+            // Requesting focus immediately can be ignored while the sheet is
+            // being removed. Wait a frame for removal to settle first.
+            delay(120)
+            runCatching { modelChipFocusRequester.requestFocus() }
+        }
+    }
+    fun openGenericSettingsFromPicker() {
+        // Switch to Remote mode first so Settings opens on its Remote section
+        // instead of the Local section when entered from Local mode.
+        onPrepareRemoteSettings()
+        pendingLocalPickerSelection = null
+        modelPickerScope.launch {
+            modelSheetState.hide()
+            modelPickerOpen = false
+            onOpenSettings()
+        }
+    }
+    fun openProviderSettingsFromPicker(providerId: ApiProviderId) {
+        // Select this provider and switch to Remote mode first (credential
+        // clearing rules apply inside the ViewModel), so Settings opens on
+        // the Remote section for exactly this provider.
+        onAddKeyForProvider(providerId)
+        pendingLocalPickerSelection = null
+        modelPickerScope.launch {
+            modelSheetState.hide()
+            modelPickerOpen = false
+            onOpenSettings()
+        }
+    }
+    LaunchedEffect(pendingLocalPickerSelection, state.modelStatus, state.localModelLoadMessage) {
+        val pending = pendingLocalPickerSelection ?: return@LaunchedEffect
+        when {
+            state.modelStatus.isReady && !state.modelStatus.isLoading &&
+                state.modelStatus.resolvedPath == pending -> closeModelPicker()
+            state.localModelLoadMessage != null -> pendingLocalPickerSelection = null
+        }
+    }
     var prevMessageCount by remember(session?.id) { mutableStateOf(messages.size) }
 
     // Per-message generation telemetry: captured the moment an assistant
@@ -1141,6 +1242,8 @@ private fun ChatScreen(
         if (currentMessageCount == prevMessageCount) {
             return@LaunchedEffect
         }
+        val forceFollowOwnMessage = currentMessageCount > prevMessageCount &&
+            currentMessages.lastOrNull()?.role == ChatRole.USER
         if (
             pendingScrollAnchor ||
             sessionAnchorRequired ||
@@ -1148,9 +1251,9 @@ private fun ChatScreen(
             currentConfigurationDiffers ||
             pendingConfigurationRestore ||
             restoredSessionId != session?.id.orEmpty() ||
-            !savedWasNearBottom ||
-            userScrollActive ||
-            isListDragged
+            (!forceFollowOwnMessage && !savedWasNearBottom) ||
+            (!forceFollowOwnMessage && userScrollActive) ||
+            (!forceFollowOwnMessage && isListDragged)
         ) {
             // Keep the count pending. The effect is keyed by every gate above,
             // so it retries when an anchor or gesture settles.
@@ -1161,6 +1264,7 @@ private fun ChatScreen(
         } else {
             chatBottomItemIndex(currentMessages.size)
         }
+        if (forceFollowOwnMessage) savedWasNearBottom = true
         programmaticScrollVersion += 1
         listState.animateScrollToItem(targetIndex)
         prevMessageCount = currentMessageCount
@@ -1293,31 +1397,36 @@ private fun ChatScreen(
             }
         },
         bottomBar = {
-            if (session != null) {
-                Column {
-                    if (session.incognito) {
-                        IncognitoBanner(
-                            onDiscard = {
-                                session.messages.forEach { message ->
-                                    telemetryCache.remove(message.id)
-                                    generationFootprints.remove(message.id)
-                                }
-                                onDiscardIncognito(session.id)
+            Column {
+                session?.takeIf { it.incognito }?.let { incognitoSession ->
+                    IncognitoBanner(
+                        onDiscard = {
+                            incognitoSession.messages.forEach { message ->
+                                telemetryCache.remove(message.id)
+                                generationFootprints.remove(message.id)
                             }
-                        )
-                    }
-                    ComposerBar(
-                        value = state.input,
-                        isGenerating = state.isGenerating,
-                        onValueChange = onInputChange,
-                        onSend = onSend,
-                        onStop = onStop,
-                        onMic = onMic,
-                        onFocusedChange = { focused ->
-                            composerFocused = focused
+                            onDiscardIncognito(incognitoSession.id)
                         }
                     )
                 }
+                ComposerBar(
+                    state = state,
+                    value = state.input,
+                    isGenerating = state.isGenerating,
+                    isLandscape = isLandscape,
+                    isEditing = state.editingMessageId != null,
+                    onValueChange = onInputChange,
+                    onSend = onSend,
+                    onStop = onStop,
+                    onMic = onMic,
+                    onFocusedChange = { focused ->
+                        composerFocused = focused
+                    },
+                    onOpenModelPicker = { openModelPicker() },
+                    onOpenSettings = onOpenSettings,
+                    onCancelEdit = onCancelEdit,
+                    modelChipFocusRequester = modelChipFocusRequester
+                )
             }
         }
     ) { padding ->
@@ -1328,26 +1437,31 @@ private fun ChatScreen(
                 "Brainstorm weekend project ideas",
                 "Help me plan my day"
             )
+            val emptyStateModeText = if (state.inferenceMode == InferenceMode.REMOTE_API) {
+                "REMOTE // ${state.selectedApiProvider.displayName.uppercase(Locale.US)} // ${ApiProviderCatalog.friendlyModelName(state.apiConfig.providerId, state.apiConfig.model).uppercase(Locale.US)}"
+            } else {
+                "LOCAL // ${(state.modelStatus.resolvedPath ?: state.modelPathInput).substringAfterLast('/').ifBlank { "LITERT-LM" }.uppercase(Locale.US)}"
+            }
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 24.dp, vertical = 24.dp),
+                    .padding(horizontal = 24.dp, vertical = if (isLandscape) 12.dp else 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(if (isLandscape) 4.dp else 8.dp))
                 // Ambient breathing core
-                Box(modifier = Modifier.size(96.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.size(if (isLandscape) 72.dp else 96.dp), contentAlignment = Alignment.Center) {
                     BreathingAura(modifier = Modifier.matchParentSize(), reducedMotion = reducedMotion)
                     Image(
                         painter = painterResource(id = R.drawable.friday_logo_blue),
                         contentDescription = "F.R.I.D.A.Y logo",
                         contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-                        modifier = Modifier.size(64.dp)
+                        modifier = Modifier.size(if (isLandscape) 48.dp else 64.dp)
                     )
                 }
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(if (isLandscape) 10.dp else 20.dp))
                 Text(
                     text = "F.R.I.D.A.Y",
                     style = MaterialTheme.typography.headlineMedium.copy(fontFamily = FridayDisplayFont),
@@ -1355,11 +1469,13 @@ private fun ChatScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "READY FOR LOCAL INFERENCE",
+                    text = emptyStateModeText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = TextTertiary
+                    color = TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(28.dp))
+                Spacer(Modifier.height(if (isLandscape) 12.dp else 28.dp))
                 prompts.forEachIndexed { index, prompt ->
                     PromptCard(
                         text = prompt,
@@ -1367,7 +1483,11 @@ private fun ChatScreen(
                         reducedMotion = reducedMotion,
                         onSubmit = {
                             onInputChange(prompt)
-                            onSend()
+                            if (state.inferenceMode == InferenceMode.REMOTE_API && state.remoteApiKeyRequired) {
+                                Toast.makeText(context, "Add an API key for ${state.selectedApiProvider.displayName} in Settings before sending.", Toast.LENGTH_LONG).show()
+                            } else {
+                                onSend()
+                            }
                         }
                     )
                     Spacer(Modifier.height(10.dp))
@@ -1493,6 +1613,28 @@ private fun ChatScreen(
                 hudMetrics = null
                 onOpenSettings()
             }
+        )
+    }
+    if (modelPickerOpen) {
+        ModelPickerSheet(
+            state = state,
+            isGenerating = state.isGenerating,
+            sheetState = modelSheetState,
+            onDismissRequest = { closeModelPicker() },
+            onSelectLocal = { path ->
+                // Keep the picker open while the model loads; the effect
+                // above closes it once this exact model is loaded, or leaves
+                // it open showing the failure message.
+                pendingLocalPickerSelection = path
+                onSelectLocalModel(path)
+            },
+            onSelectModel = { providerId, model ->
+                onSelectApiProviderModel(providerId, model)
+                closeModelPicker()
+            },
+            onThinkingChange = onApiThinkingChange,
+            onOpenSettings = { openGenericSettingsFromPicker() },
+            onAddKeyForProvider = { providerId -> openProviderSettingsFromPicker(providerId) }
         )
     }
 }
@@ -1815,7 +1957,9 @@ private fun formatDiagnostics(d: DiagnosticsInfo): String = buildString {
     appendLine("ABI: ${d.abi}")
     appendLine("App: v${d.appVersion}")
     appendLine("Mode: ${d.inferenceMode}")
+    appendLine("Provider: ${d.providerName.ifBlank { "(none)" }}")
     appendLine("Model: ${d.modelFile.ifBlank { "(none)" }}")
+    appendLine("Thinking: ${if (d.thinkingEnabled) "enabled" else "off"}")
     d.modelLoadMs?.let { appendLine("Last model load: $it ms") }
     d.lastGenerationMs?.let { appendLine("Last generation: $it ms") }
     d.lastGenerationError?.let { appendLine("Last error: $it") }
@@ -2083,14 +2227,161 @@ private fun TemplateEditorDialog(
 }
 
 @Composable
+private fun ComposerContextBar(
+    state: ChatUiState,
+    focusRequester: FocusRequester,
+    onOpenPicker: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val remote = state.inferenceMode == InferenceMode.REMOTE_API
+    val provider = state.selectedApiProvider
+    val rawModel = if (remote) {
+        state.apiConfig.model.ifBlank { "(provider default)" }
+    } else {
+        state.modelStatus.resolvedPath ?: state.modelPathInput.ifBlank { "Local model" }
+    }
+    val displayModel = if (remote) {
+        ApiProviderCatalog.friendlyModelName(state.apiConfig.providerId, state.apiConfig.model)
+    } else {
+        rawModel.substringAfterLast('/').ifBlank { "Local model" }
+    }
+    val providerName = if (remote) provider.displayName else "On-device"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .widthIn(max = 180.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(ObsidianSurfaceElevated)
+                .border(1.dp, SpecularHighlightSubtle, RoundedCornerShape(999.dp))
+                .clickable { onOpenPicker() }
+                .focusRequester(focusRequester)
+                .padding(horizontal = 8.dp, vertical = 8.dp)
+                .semantics(mergeDescendants = true) {
+                    contentDescription = "Model $rawModel, provider $providerName"
+                    role = Role.Button
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (remote) {
+                ProviderLogo(logo = provider.logo, size = 24.dp)
+            } else {
+                Image(
+                    painter = painterResource(R.drawable.friday_logo_blue),
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = displayModel,
+                style = MaterialTheme.typography.labelLarge,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Icon(
+                imageVector = Icons.Default.ExpandMore,
+                contentDescription = null,
+                tint = TextSecondary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        if (remote && state.remoteApiKeyRequired) {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(TelemetryAmber.copy(alpha = 0.12f))
+                    .border(1.dp, TelemetryAmber.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                    .clickable { onOpenSettings() }
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = "No API key for $providerName. Open Settings."
+                        role = Role.Button
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Key,
+                    contentDescription = null,
+                    tint = TelemetryAmber,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "No key",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TelemetryAmber,
+                    maxLines = 1
+                )
+            }
+        }
+        if (remote && state.selectedThinkingSupport != com.friday.assistant.data.ApiThinkingSupport.NONE && state.apiConfig.thinkingEnabled) {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(TelemetryAmber.copy(alpha = 0.10f))
+                    .border(1.dp, TelemetryAmber.copy(alpha = 0.42f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .semantics { contentDescription = "Thinking enabled" },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Thinking on",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TelemetryAmber,
+                    maxLines = 1
+                )
+            }
+        }
+        if (state.nextMessageConfigPending) {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(StarkCyanPrimary.copy(alpha = 0.12f))
+                    .border(1.dp, CyanBorderGlow, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .semantics { contentDescription = "Model changes apply to the next message" },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Next message",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = StarkCyanPrimary,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ComposerBar(
+    state: ChatUiState,
     value: String,
     isGenerating: Boolean,
+    isLandscape: Boolean,
+    isEditing: Boolean,
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
     onMic: () -> Unit,
-    onFocusedChange: (Boolean) -> Unit
+    onFocusedChange: (Boolean) -> Unit,
+    onOpenModelPicker: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onCancelEdit: () -> Unit,
+    modelChipFocusRequester: FocusRequester
 ) {
     var focused by remember { mutableStateOf(false) }
     val composerShape = RoundedCornerShape(26.dp)
@@ -2112,10 +2403,24 @@ private fun ComposerBar(
             .background(MaterialTheme.colorScheme.background)
             .navigationBarsPadding()
     ) {
+        ComposerContextBar(
+            state = state,
+            focusRequester = modelChipFocusRequester,
+            onOpenPicker = onOpenModelPicker,
+            onOpenSettings = onOpenSettings
+        )
+        state.localModelLoadMessage?.takeIf { it.isNotBlank() }?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.Bottom
         ) {
             Box(
@@ -2156,29 +2461,56 @@ private fun ComposerBar(
                         }
                         .border(width = 1.2.dp, color = borderColor, shape = composerShape)
                 ) {
-                    if (value.isBlank()) {
-                        Text(
-                            text = if (isGenerating) "Generating..." else "Message F.R.I.D.A.Y...",
-                            color = TextTertiary,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (isEditing) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 18.dp, end = 8.dp, top = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Editing message",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = StarkCyanPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = onCancelEdit,
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Cancel", color = TextSecondary)
+                                }
+                            }
+                        }
+                        if (value.isBlank()) {
+                            Text(
+                                text = when {
+                                    isGenerating -> "Generating..."
+                                    isEditing -> "Edit your message..."
+                                    else -> "Message F.R.I.D.A.Y..."
+                                },
+                                color = TextTertiary,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
+                            )
+                        }
+                        BasicTextField(
+                            value = value,
+                            onValueChange = onValueChange,
+                            enabled = !isGenerating,
+                            textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp, lineHeight = 20.sp),
+                            cursorBrush = SolidColor(StarkCyanPrimary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged {
+                                    focused = it.isFocused
+                                    onFocusedChange(it.isFocused)
+                                }
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            maxLines = if (isLandscape) 2 else 6
                         )
                     }
-                    BasicTextField(
-                        value = value,
-                        onValueChange = onValueChange,
-                        enabled = !isGenerating,
-                        textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp, lineHeight = 20.sp),
-                        cursorBrush = SolidColor(StarkCyanPrimary),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged {
-                                focused = it.isFocused
-                                onFocusedChange(it.isFocused)
-                            }
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                        maxLines = 6
-                    )
                 }
             }
             Spacer(Modifier.width(8.dp))
@@ -2196,7 +2528,7 @@ private fun ComposerBar(
 private enum class ComposerAction { MIC, SEND, STOP }
 
 /**
- * Kinetic composer action: one 44dp tactile target whose pill morphs between
+ * Kinetic composer action: one 48dp tactile target whose pill morphs between
  * Mic (empty input), Send (gradient cyan pill, dark icon) and Stop (crimson
  * glass pill, stop square) via AnimatedContent, with 0.90f press compression.
  */
@@ -2228,7 +2560,7 @@ private fun ComposerActionButton(
 
     Box(
         modifier = Modifier
-            .size(44.dp)
+            .size(48.dp)
             .graphicsLayer {
                 scaleX = pressScale
                 scaleY = pressScale
@@ -2268,7 +2600,7 @@ private fun ComposerActionButton(
         ) { target ->
             Box(
                 modifier = Modifier
-                    .size(46.dp)
+                    .size(48.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .then(
                         when (target) {
@@ -2291,7 +2623,7 @@ private fun ComposerActionButton(
                 when (target) {
                     ComposerAction.SEND -> Icon(
                         Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Send",
+                        contentDescription = null,
                         tint = LegacyOnPrimaryDark,
                         modifier = Modifier.size(20.dp)
                     )
@@ -2303,7 +2635,7 @@ private fun ComposerActionButton(
                     )
                     ComposerAction.MIC -> Icon(
                         Icons.Default.Mic,
-                        contentDescription = "Speak input",
+                        contentDescription = null,
                         tint = TextSecondary,
                         modifier = Modifier.size(20.dp)
                     )

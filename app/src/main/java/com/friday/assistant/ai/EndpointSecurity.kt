@@ -117,6 +117,18 @@ object CredentialBinding {
             )
         }
 
+        if (currentBoundOrigin.isBlank() && newOrigin != null) {
+            // An unbound key (entered while the endpoint was blank or invalid)
+            // must not be carried onto a valid new origin: that would silently
+            // bind it to a provider it was never entered for. Clear it and
+            // require re-entry against the new host.
+            return CredentialChange(
+                apiKey = "",
+                apiKeyOrigin = "",
+                message = "Endpoint origin changed. The saved API key was cleared. Re-enter the API key for the new host."
+            )
+        }
+
         return CredentialChange(currentKey, currentBoundOrigin, null)
     }
 }

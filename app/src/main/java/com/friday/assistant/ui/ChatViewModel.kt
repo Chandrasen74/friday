@@ -10,6 +10,10 @@ import com.friday.assistant.ai.EndpointSecurity
 import com.friday.assistant.ai.LiteRtLmService
 import com.friday.assistant.ai.RemoteErrorPolicy
 import com.friday.assistant.data.ApiEndpointConfig
+import com.friday.assistant.data.ApiProviderCatalog
+import com.friday.assistant.data.ApiProviderId
+import com.friday.assistant.data.ApiProviderPreset
+import com.friday.assistant.data.ApiThinkingSupport
 import com.friday.assistant.data.ChatMessage
 import com.friday.assistant.data.ChatRole
 import com.friday.assistant.data.ChatSession
@@ -28,6 +32,8 @@ import com.friday.assistant.data.StreamingProgressPersistenceGate
 import com.friday.assistant.data.GenerationMetrics
 import com.friday.assistant.data.InferenceMode
 import com.friday.assistant.data.IncognitoPolicy
+import com.friday.assistant.data.LocalModelLoadGate
+import com.friday.assistant.data.localLoadRefusalMessage
 import com.friday.assistant.data.LocalPersistencePolicy
 import com.friday.assistant.data.MemoryContext
 import com.friday.assistant.data.MemoryItem
@@ -35,6 +41,7 @@ import com.friday.assistant.data.MemorySnapshot
 import com.friday.assistant.data.MemoryStore
 import com.friday.assistant.data.ModelStatus
 import com.friday.assistant.data.PersonaConfig
+import com.friday.assistant.data.shouldBlockLocalSend
 import com.friday.assistant.speech.TtsService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -55,6 +62,12 @@ import java.util.concurrent.atomic.AtomicLong
 private const val HTTPS_ENDPOINT_REQUIRED_MESSAGE =
     "Endpoint URL must use https:// (for example https://api.example.com/v1). Cleartext http:// is not allowed."
 private const val STREAMING_CHAT_PERSIST_INTERVAL_MS = 250L
+private const val LOCAL_MODEL_LOADING_SEND_MESSAGE =
+    "Local model is still loading. Wait for it to finish before sending."
+private const val LOCAL_MODEL_UNLOADING_SEND_MESSAGE =
+    "Local model is unloading. Wait for it to finish before sending."
+private const val LOCAL_MODEL_UNLOAD_FAILED_MESSAGE =
+    "Could not unload the local model. Stop any active generation and try again."
 
 data class DiagnosticsInfo(
     val device: String = "",
@@ -63,6 +76,8 @@ data class DiagnosticsInfo(
     val appVersion: String = "",
     val inferenceMode: String = "",
     val modelFile: String = "",
+    val providerName: String = "",
+    val thinkingEnabled: Boolean = false,
     val modelLoadMs: Long? = null,
     val lastGenerationMs: Long? = null,
     val lastGenerationError: String? = null,
@@ -89,6 +104,7 @@ data class ChatUiState(
     val lastGenerationError: String? = null,
     val lastPersistenceError: String? = null,
     val editingMessageId: String? = null,
+    val nextMessageConfigPending: Boolean = false,
     val availableModels: List<String> = emptyList(),
     val apiTestMessage: String? = null,
     val personaConfig: PersonaConfig = PersonaConfig(),
@@ -108,10 +124,27 @@ data class ChatUiState(
     val editingTemplateId: String? = null,
     val selectedTemplateId: String? = null,
     val templateMessage: String? = null,
-    val templatePersistenceError: String? = null
+    val templatePersistenceError: String? = null,
+    val localModelLoadPendingPath: String? = null,
+    val localModelLoadMessage: String? = null
 ) {
     val activeSession: ChatSession?
         get() = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
+
+    val selectedApiProvider: ApiProviderPreset
+        get() = ApiProviderCatalog.preset(apiConfig.providerId)
+
+    val selectedThinkingSupport: ApiThinkingSupport
+        get() = ApiProviderCatalog.thinkingSupport(
+            providerId = apiConfig.providerId,
+            baseUrl = apiConfig.baseUrl,
+            model = apiConfig.model
+        )
+
+    val remoteApiKeyRequired: Boolean
+        get() = inferenceMode == InferenceMode.REMOTE_API &&
+            apiConfig.providerId != ApiProviderId.CUSTOM &&
+            apiConfig.apiKey.isBlank()
 
     val sessionSearchResults: List<ConversationSearchResult>
         get() = ConversationSearch.searchConversations(sessions, sessionSearchQuery)
@@ -133,6 +166,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val memoryStore = MemoryStore(application.applicationContext)
     private val tts = TtsService(application.applicationContext)
     private var generationJob: Job? = null
+    private val localModelLoadGate = LocalModelLoadGate()
+    private var localModelLoadJob: Job? = null
     private val generationId = AtomicLong(0L)
     @Volatile private var activeGenerationId: Long = 0L
     private val generationErrorLock = Any()
@@ -196,14 +231,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             persistChats()
         }
         tts.onSpeakingChanged = { speaking -> if (!speaking) setSpeakingMessage(null) }
-        viewModelScope.launch {
+        // The startup load is a normal gated local load: it begins a gate
+        // request before the long bundled-model preparation and is tracked
+        // in localModelLoadJob, so a picker, Settings, remote, or unload
+        // selection can supersede it. A superseded startup publishes no
+        // path, status, or engine result over the newer selection.
+        val startupRequestId = localModelLoadGate.begin()
+        val startupJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val appContext = getApplication<Application>().applicationContext
             var copyComplete = false
             var discovered = ""
             var copyErrorMessage: String? = null
             try {
                 discovered = LiteRtLmService.discoverDefaultModelPath(appContext) { progress ->
-                    if (!copyComplete) {
+                    if (!copyComplete && localModelLoadGate.isCurrent(startupRequestId)) {
                         _uiState.update {
                             it.copy(
                                 bundledCopyProgress = progress,
@@ -212,19 +253,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }.orEmpty()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 copyErrorMessage = "Failed to prepare bundled models"
                 Log.e("FRIDAY", "MODEL: bundled copy failed for startup: ${e.javaClass.simpleName}")
             } finally {
                 copyComplete = true
+                // Always clear the startup-owned progress flag so the
+                // Preparing destination exits even when this startup was
+                // superseded and cancelled during the copy.
                 _uiState.update { it.copy(bundledCopyProgress = null) }
             }
 
+            refreshAvailableModels()
+            if (!localModelLoadGate.isCurrent(startupRequestId)) return@launch
+
             val chosen = savedPathPref.ifBlank { discovered }
             _uiState.update { it.copy(modelPathInput = chosen) }
-            refreshAvailableModels()
 
             if (copyErrorMessage != null) {
+                if (!localModelLoadGate.isCurrent(startupRequestId)) return@launch
+                localModelLoadGate.clearIfCurrent(startupRequestId)
                 _uiState.update {
                     it.copy(
                         modelStatus = ModelStatus(
@@ -239,6 +289,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             val chosenFile = if (chosen.isNotBlank()) java.io.File(chosen) else null
             if (chosen.isBlank() || chosenFile == null || !chosenFile.exists() || !chosenFile.isFile || chosenFile.length() <= 0L) {
+                if (!localModelLoadGate.isCurrent(startupRequestId)) return@launch
+                localModelLoadGate.clearIfCurrent(startupRequestId)
                 _uiState.update {
                     it.copy(
                         modelStatus = ModelStatus(
@@ -251,6 +303,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            if (!localModelLoadGate.isCurrent(startupRequestId)) return@launch
             _uiState.update { it.copy(modelStatus = localService.currentStatus(configuredPath = chosen, loading = true)) }
             val t0 = System.currentTimeMillis()
             val result = localService.loadModel(chosen, savedUseGpu)
@@ -259,6 +312,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 "FRIDAY",
                 "MODEL: startup load ${result.fold(onSuccess = { "ok" }, onFailure = { "failed: ${it.javaClass.simpleName}" })} in $lastModelLoadMs ms (${chosen.substringAfterLast('/')})"
             )
+            if (!localModelLoadGate.isCurrent(startupRequestId)) return@launch
+            localModelLoadGate.clearIfCurrent(startupRequestId)
             _uiState.update { state ->
                 state.copy(
                     modelStatus = result.getOrElse {
@@ -268,6 +323,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
             pushDiagnostics()
         }
+        localModelLoadJob = startupJob
+        startupJob.start()
     }
 
     fun onInputChange(value: String) { _uiState.update { it.copy(input = value) } }
@@ -405,10 +462,334 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun openChatsStorage(open: Boolean) { _uiState.update { it.copy(chatsStorageOpen = open, personaMemoryOpen = false, settingsOpen = if (open) true else it.settingsOpen) } }
     fun openPersonaMemory(open: Boolean) { _uiState.update { it.copy(personaMemoryOpen = open, chatsStorageOpen = false, settingsOpen = if (open) true else it.settingsOpen) } }
 
-    fun onInferenceModeChange(mode: InferenceMode) {
-        _uiState.update { it.copy(inferenceMode = mode) }
-        appPrefs.edit().putString("inference_mode", mode.name).apply()
+    // Supersedes any pending local load: cancels its job and invalidates its
+    // generation so a stale completion is ignored entirely. Returns true when
+    // a load was pending, in which case callers must also clear the loading
+    // status truthfully, because the superseded load may already have closed
+    // the previously loaded engine and will not publish a status of its own.
+    private fun supersedePendingLocalLoad(): Boolean {
+        val wasPending = localModelLoadGate.hasPending()
+        val job = localModelLoadJob
+        localModelLoadJob = null
+        job?.cancel()
+        if (wasPending) {
+            localModelLoadGate.invalidate()
+        }
+        // Cancelling the ViewModel job cannot stop a blocking native
+        // Engine.initialize, so also supersede the load intent inside the
+        // service. A superseded load then closes and discards its
+        // initialized engine instead of assigning it behind this newer
+        // selection. A completed job reference left in localModelLoadJob
+        // makes this a harmless intent bump when nothing was pending.
+        if (wasPending || job != null) {
+            localService.invalidatePendingLoad()
+        }
+        return wasPending
     }
+
+    private fun noLocalModelLoadedStatus(configuredPath: String): ModelStatus =
+        ModelStatus(
+            configuredPath = configuredPath,
+            statusText = "No local model loaded"
+        )
+
+    private fun isLocalLoadSendBlocked(state: ChatUiState = _uiState.value): Boolean =
+        shouldBlockLocalSend(
+            inferenceMode = state.inferenceMode,
+            hasPendingLoad = localModelLoadGate.hasPending(),
+            pendingPath = state.localModelLoadPendingPath,
+            modelIsLoading = state.modelStatus.isLoading
+        )
+
+    // Truthful blocked-send wording for the pending local operation: an
+    // unload reports unloading, every other pending load reports loading.
+    private fun localBusySendMessage(state: ChatUiState = _uiState.value): String =
+        if (state.modelStatus.statusText.startsWith("Unloading model")) {
+            LOCAL_MODEL_UNLOADING_SEND_MESSAGE
+        } else {
+            LOCAL_MODEL_LOADING_SEND_MESSAGE
+        }
+
+    fun onInferenceModeChange(mode: InferenceMode) {
+        // An explicit mode change supersedes any pending local load.
+        val supersededPendingLoad = supersedePendingLocalLoad()
+        _uiState.update {
+            it.copy(
+                inferenceMode = mode,
+                localModelLoadPendingPath = null,
+                localModelLoadMessage = null,
+                modelStatus = if (supersededPendingLoad) {
+                    noLocalModelLoadedStatus(it.modelPathInput)
+                } else {
+                    it.modelStatus
+                }
+            )
+        }
+        appPrefs.edit().putString("inference_mode", mode.name).apply()
+        pushDiagnostics()
+    }
+
+    fun selectLocalMode() {
+        val supersededPendingLoad = supersedePendingLocalLoad()
+        _uiState.update {
+            it.copy(
+                inferenceMode = InferenceMode.LOCAL,
+                localModelLoadPendingPath = null,
+                localModelLoadMessage = null,
+                modelStatus = if (supersededPendingLoad) {
+                    noLocalModelLoadedStatus(it.modelPathInput)
+                } else {
+                    it.modelStatus
+                },
+                nextMessageConfigPending = it.nextMessageConfigPending || it.isGenerating
+            )
+        }
+        appPrefs.edit().putString("inference_mode", InferenceMode.LOCAL.name).apply()
+        pushDiagnostics()
+    }
+
+    fun selectLocalModel(path: String) {
+        val normalized = path.trim()
+        if (normalized.isBlank()) {
+            selectLocalMode()
+            return
+        }
+        val state = _uiState.value
+        // Never swap the loaded model while it is generating a reply or
+        // extracting memories: the load would close the engine in use.
+        // Leave the current selection untouched and say so clearly, before
+        // superseding anything or taking the already-loaded fast path.
+        localLoadRefusalMessage(
+            isGenerating = state.isGenerating,
+            isMemoryBusy = state.isMemoryBusy
+        )?.let { refusal ->
+            _uiState.update {
+                it.copy(localModelLoadMessage = refusal)
+            }
+            return
+        }
+        if (state.localModelLoadPendingPath == normalized && localModelLoadGate.hasPending()) {
+            _uiState.update {
+                it.copy(localModelLoadMessage = "A local model is already loading.")
+            }
+            return
+        }
+        // A newer local selection for a different path supersedes any pending
+        // load. Its job is cancelled and its generation invalidated, so the
+        // stale completion below is ignored entirely even if it names the
+        // same path that is selected again later.
+        supersedePendingLocalLoad()
+        val previousPath = state.modelPathInput
+        val previousResolvedPath = state.modelStatus.resolvedPath
+        val previousMode = state.inferenceMode
+        // Fast path: the requested model is already the loaded one. Only the
+        // mode and persisted path need to catch up; no reload is required.
+        if (state.modelStatus.isReady && !state.modelStatus.isLoading && previousResolvedPath == normalized) {
+            _uiState.update {
+                it.copy(
+                    modelPathInput = normalized,
+                    inferenceMode = InferenceMode.LOCAL,
+                    localModelLoadPendingPath = null,
+                    localModelLoadMessage = null,
+                    nextMessageConfigPending = it.nextMessageConfigPending || it.isGenerating
+                )
+            }
+            appPrefs.edit()
+                .putString("model_path", normalized)
+                .putString("inference_mode", InferenceMode.LOCAL.name)
+                .apply()
+            pushDiagnostics()
+            return
+        }
+        // Load through the same path as Settings "Load model". The previous
+        // selection (path, mode, persisted prefs) is left untouched until the
+        // load succeeds, so a failure cannot mark an unloaded model selected.
+        // This request gets a unique generation id. Only the latest generation
+        // may publish below, regardless of path equality.
+        val requestId = localModelLoadGate.begin()
+        _uiState.update {
+            it.copy(localModelLoadPendingPath = normalized, localModelLoadMessage = null)
+        }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = loadLocalModelPath(normalized)
+            // A newer intent (remote provider, mode change, Settings load, or a
+            // newer local selection) invalidates this generation and cancels
+            // this job. A stale completion is ignored entirely: no persist, no
+            // restore, and no modelStatus overwrite of the newer selection.
+            if (!localModelLoadGate.isCurrent(requestId)) return@launch
+            if (result.isSuccess) {
+                val status = result.getOrThrow()
+                val resolved = status.resolvedPath ?: normalized
+                localModelLoadGate.clearIfCurrent(requestId)
+                _uiState.update {
+                    it.copy(
+                        modelPathInput = resolved,
+                        inferenceMode = InferenceMode.LOCAL,
+                        localModelLoadPendingPath = null,
+                        localModelLoadMessage = null,
+                        modelStatus = status.copy(configuredPath = resolved),
+                        nextMessageConfigPending = it.nextMessageConfigPending || it.isGenerating
+                    )
+                }
+                appPrefs.edit()
+                    .putString("model_path", resolved)
+                    .putString("inference_mode", InferenceMode.LOCAL.name)
+                    .apply()
+            } else {
+                // The failed load closed the previous engine. Best effort:
+                // reload the previously loaded model so the kept selection is
+                // also the loaded one. If that is not possible, truthfully
+                // report that no model is loaded instead of selecting the new one.
+                var restored: ModelStatus? = null
+                if (!previousResolvedPath.isNullOrBlank() && previousResolvedPath != normalized &&
+                    java.io.File(previousResolvedPath).exists() &&
+                    localModelLoadGate.isCurrent(requestId)
+                ) {
+                    val restoreResult = loadLocalModelPath(previousResolvedPath)
+                    if (restoreResult.isSuccess && localModelLoadGate.isCurrent(requestId)) {
+                        restored = restoreResult.getOrThrow()
+                    }
+                }
+                // Re-check after the restore load: a newer selection made
+                // while restoring wins and must not be overwritten here. A
+                // failed load never restores over a newer successful load.
+                if (!localModelLoadGate.isCurrent(requestId)) return@launch
+                localModelLoadGate.clearIfCurrent(requestId)
+                _uiState.update {
+                    it.copy(
+                        modelPathInput = previousPath,
+                        inferenceMode = previousMode,
+                        localModelLoadPendingPath = null,
+                        localModelLoadMessage = "Failed to load model. The new model was not selected.",
+                        modelStatus = restored?.copy(configuredPath = previousPath)
+                            ?: localService.currentStatus(
+                                configuredPath = previousPath,
+                                error = "Failed to load model"
+                            )
+                    )
+                }
+            }
+            pushDiagnostics()
+        }
+        localModelLoadJob = job
+        job.start()
+    }
+
+    /**
+     * Picker "Add key" for [providerId]: select that preset and switch to
+     * Remote mode (applying the credential clearing rules for the new origin)
+     * without opening Settings yet, so the caller can hide the picker first
+     * and then open Settings already showing the Remote section for the
+     * chosen provider.
+     */
+    fun prepareAddKeyForProvider(providerId: ApiProviderId) {
+        selectApiProvider(providerId)
+    }
+
+    /**
+     * Generic picker Settings entry: switch to Remote mode (keeping the
+     * current provider and endpoint) without opening Settings yet, so the
+     * caller can hide the picker first and then open Settings already
+     * showing the Remote section.
+     */
+    fun prepareRemoteSettings() {
+        val supersededPendingLoad = supersedePendingLocalLoad()
+        _uiState.update {
+            it.copy(
+                inferenceMode = InferenceMode.REMOTE_API,
+                localModelLoadPendingPath = null,
+                localModelLoadMessage = null,
+                modelStatus = if (supersededPendingLoad) {
+                    noLocalModelLoadedStatus(it.modelPathInput)
+                } else {
+                    it.modelStatus
+                }
+            )
+        }
+        appPrefs.edit().putString("inference_mode", InferenceMode.REMOTE_API.name).apply()
+        pushDiagnostics()
+    }
+
+    fun selectApiProvider(providerId: ApiProviderId) {
+        val current = _uiState.value.apiConfig
+        if (providerId == ApiProviderId.CUSTOM) {
+            val next = clampThinking(current.copy(providerId = ApiProviderId.CUSTOM))
+            updateApi(
+                transform = { next },
+                inferenceMode = InferenceMode.REMOTE_API
+            )
+            appPrefs.edit().putString("inference_mode", InferenceMode.REMOTE_API.name).apply()
+            pushDiagnostics()
+            return
+        }
+
+        val preset = ApiProviderCatalog.preset(providerId)
+        val change = CredentialBinding.onEndpointChanged(
+            currentKey = current.apiKey,
+            currentBoundOrigin = current.apiKeyOrigin,
+            newUrl = preset.baseUrl
+        )
+        updateApi(
+            transform = {
+                clampThinking(
+                    it.copy(
+                        baseUrl = preset.baseUrl,
+                        model = preset.defaultModel,
+                        providerId = preset.id,
+                        apiKey = change.apiKey,
+                        apiKeyOrigin = change.apiKeyOrigin
+                    )
+                )
+            },
+            inferenceMode = InferenceMode.REMOTE_API
+        )
+        appPrefs.edit().putString("inference_mode", InferenceMode.REMOTE_API.name).apply()
+        change.message?.let { message ->
+            _uiState.update { it.copy(apiTestMessage = message) }
+        }
+        pushDiagnostics()
+    }
+
+    fun selectApiProviderModel(providerId: ApiProviderId, model: String) {
+        val current = _uiState.value.apiConfig
+        if (providerId == ApiProviderId.CUSTOM) {
+            val next = clampThinking(current.copy(providerId = ApiProviderId.CUSTOM, model = model.trim()))
+            updateApi(
+                transform = { next },
+                inferenceMode = InferenceMode.REMOTE_API
+            )
+            appPrefs.edit().putString("inference_mode", InferenceMode.REMOTE_API.name).apply()
+            pushDiagnostics()
+            return
+        }
+
+        val preset = ApiProviderCatalog.preset(providerId)
+        val change = CredentialBinding.onEndpointChanged(
+            currentKey = current.apiKey,
+            currentBoundOrigin = current.apiKeyOrigin,
+            newUrl = preset.baseUrl
+        )
+        updateApi(
+            transform = {
+                clampThinking(
+                    it.copy(
+                        baseUrl = preset.baseUrl,
+                        model = model.trim(),
+                        providerId = preset.id,
+                        apiKey = change.apiKey,
+                        apiKeyOrigin = change.apiKeyOrigin
+                    )
+                )
+            },
+            inferenceMode = InferenceMode.REMOTE_API
+        )
+        appPrefs.edit().putString("inference_mode", InferenceMode.REMOTE_API.name).apply()
+        change.message?.let { message ->
+            _uiState.update { it.copy(apiTestMessage = message) }
+        }
+        pushDiagnostics()
+    }
+
     fun onApiBaseUrlChange(value: String) {
         val current = _uiState.value.apiConfig
         val change = CredentialBinding.onEndpointChanged(
@@ -417,15 +798,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             newUrl = value
         )
         updateApi {
-            it.copy(
-                baseUrl = value,
-                apiKey = change.apiKey,
-                apiKeyOrigin = change.apiKeyOrigin
+            clampThinking(
+                it.copy(
+                    baseUrl = value,
+                    providerId = ApiProviderId.CUSTOM,
+                    apiKey = change.apiKey,
+                    apiKeyOrigin = change.apiKeyOrigin
+                )
             )
         }
         change.message?.let { message ->
             _uiState.update { it.copy(apiTestMessage = message) }
         }
+        pushDiagnostics()
     }
 
     fun onApiKeyChange(value: String) {
@@ -436,9 +821,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 apiKeyOrigin = CredentialBinding.bindOrigin(current.baseUrl, value, "")
             )
         }
+        pushDiagnostics()
     }
 
-    fun onApiModelChange(value: String) { updateApi { it.copy(model = value) } }
+    fun onApiModelChange(value: String) {
+        updateApi { clampThinking(it.copy(model = value.trim())) }
+        pushDiagnostics()
+    }
+
+    fun onApiThinkingChange(enabled: Boolean) {
+        val current = _uiState.value.apiConfig
+        val support = ApiProviderCatalog.thinkingSupport(
+            providerId = current.providerId,
+            baseUrl = current.baseUrl,
+            model = current.model
+        )
+        if (enabled && support == ApiThinkingSupport.NONE) {
+            _uiState.update { it.copy(apiTestMessage = "Thinking mode is not supported for this provider and model.") }
+            return
+        }
+        updateApi { it.copy(thinkingEnabled = enabled && support != ApiThinkingSupport.NONE) }
+        pushDiagnostics()
+    }
 
     fun refreshAvailableModels() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -451,6 +855,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val config = _uiState.value.apiConfig
         if (!isValidEndpointUrl(config.baseUrl)) {
             _uiState.update { it.copy(apiTestMessage = HTTPS_ENDPOINT_REQUIRED_MESSAGE) }
+            return
+        }
+        if (config.providerId != ApiProviderId.CUSTOM && config.apiKey.isBlank()) {
+            _uiState.update {
+                it.copy(apiTestMessage = "Add an API key for ${ApiProviderCatalog.preset(config.providerId).displayName} before testing.")
+            }
             return
         }
         viewModelScope.launch {
@@ -516,7 +926,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             abi = android.os.Build.SUPPORTED_ABIS.firstOrNull().orEmpty(),
             appVersion = "${pkg?.versionName ?: "?"} (versionCode $versionCode)",
             inferenceMode = if (s.inferenceMode == InferenceMode.REMOTE_API) "Remote API" else "Local (LiteRT-LM)",
-            modelFile = s.modelStatus.resolvedPath?.substringAfterLast('/') ?: s.modelPathInput.substringAfterLast('/'),
+            modelFile = if (s.inferenceMode == InferenceMode.REMOTE_API) {
+                s.apiConfig.model.ifBlank { "(provider default)" }
+            } else {
+                s.modelStatus.resolvedPath?.substringAfterLast('/') ?: s.modelPathInput.substringAfterLast('/')
+            },
+            providerName = if (s.inferenceMode == InferenceMode.REMOTE_API) {
+                s.selectedApiProvider.displayName
+            } else {
+                "On-device"
+            },
+            thinkingEnabled = s.inferenceMode == InferenceMode.REMOTE_API && s.apiConfig.thinkingEnabled,
             modelLoadMs = lastModelLoadMs,
             lastGenerationMs = lastGenerationMs,
             lastGenerationError = if (
@@ -579,12 +999,43 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             true
         }
 
-    private fun updateApi(transform: (ApiEndpointConfig) -> ApiEndpointConfig) {
-        _uiState.update { state ->
-            val next = transform(state.apiConfig)
-            apiService.saveConfig(next)
-            state.copy(apiConfig = next)
+    private fun updateApi(
+        inferenceMode: InferenceMode? = null,
+        transform: (ApiEndpointConfig) -> ApiEndpointConfig
+    ) {
+        // An explicit remote selection supersedes a pending local load and
+        // invalidates its generation; plain config edits (key, model,
+        // thinking) pass a null mode and do not supersede anything.
+        val supersededPendingLoad = if (inferenceMode != null) {
+            supersedePendingLocalLoad()
+        } else {
+            false
         }
+        _uiState.update { state ->
+            val next = clampThinking(transform(state.apiConfig))
+            apiService.saveConfig(next)
+            state.copy(
+                apiConfig = next,
+                inferenceMode = inferenceMode ?: state.inferenceMode,
+                localModelLoadPendingPath = if (inferenceMode != null) null else state.localModelLoadPendingPath,
+                localModelLoadMessage = if (inferenceMode != null) null else state.localModelLoadMessage,
+                modelStatus = if (supersededPendingLoad) {
+                    noLocalModelLoadedStatus(state.modelPathInput)
+                } else {
+                    state.modelStatus
+                },
+                nextMessageConfigPending = state.nextMessageConfigPending || state.isGenerating
+            )
+        }
+    }
+
+    private fun clampThinking(config: ApiEndpointConfig): ApiEndpointConfig {
+        val supported = ApiProviderCatalog.thinkingSupport(
+            providerId = config.providerId,
+            baseUrl = config.baseUrl,
+            model = config.model
+        ) != ApiThinkingSupport.NONE
+        return config.copy(thinkingEnabled = config.thinkingEnabled && supported)
     }
 
     fun saveApiConfig() { apiService.saveConfig(_uiState.value.apiConfig) }
@@ -852,6 +1303,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(memoryBusyMessage = HTTPS_ENDPOINT_REQUIRED_MESSAGE) }
             return
         }
+        if (mode == InferenceMode.REMOTE_API && apiConfig.providerId != ApiProviderId.CUSTOM && apiConfig.apiKey.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    memoryBusyMessage =
+                        "Add an API key for ${ApiProviderCatalog.preset(apiConfig.providerId).displayName} before extracting memories."
+                )
+            }
+            return
+        }
+        if (mode == InferenceMode.LOCAL && isLocalLoadSendBlocked()) {
+            _uiState.update { it.copy(memoryBusyMessage = localBusySendMessage()) }
+            return
+        }
         if (mode == InferenceMode.LOCAL && !localStatus.isReady) {
             _uiState.update { it.copy(memoryBusyMessage = "Load a local model in Settings to extract memories.") }
             return
@@ -1018,6 +1482,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 activeSessionId = id,
+                input = "",
                 sessionSearchQuery = "",
                 settingsOpen = false,
                 chatsStorageOpen = false,
@@ -1046,7 +1511,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     state.activeSessionId
                 }
-                state.copy(sessions = remaining, activeSessionId = active, editingMessageId = if (state.activeSessionId == id) null else state.editingMessageId)
+                state.copy(
+                    sessions = remaining,
+                    activeSessionId = active,
+                    // Deleting the active chat must not carry its draft into
+                    // the next chat (consistent with selectSession).
+                    input = if (state.activeSessionId == id) "" else state.input,
+                    editingMessageId = if (state.activeSessionId == id) null else state.editingMessageId
+                )
             }
         }
         persistChats()
@@ -1104,12 +1576,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(modelStatus = localService.currentStatus(error = "Enter a .litertlm model path.")) }
             return
         }
-        viewModelScope.launch {
-            _uiState.update { it.copy(modelStatus = localService.currentStatus(configuredPath = path, loading = true)) }
-            val t0 = System.currentTimeMillis()
-            val result = localService.loadModel(path, _uiState.value.useGpu)
-            lastModelLoadMs = System.currentTimeMillis() - t0
-            Log.i("FRIDAY", "MODEL: ${result.fold(onSuccess = { "loaded" }, onFailure = { "failed: ${it.javaClass.simpleName}" })} in $lastModelLoadMs ms (${path.substringAfterLast('/')})")
+        // Same mutual exclusion as the picker: never close the engine
+        // while it is generating or extracting memories. The refusal is
+        // published on the status error (visible in Settings) and on the
+        // load message (visible on the chat screen), without superseding
+        // or starting any load.
+        localLoadRefusalMessage(
+            isGenerating = _uiState.value.isGenerating,
+            isMemoryBusy = _uiState.value.isMemoryBusy
+        )?.let { refusal ->
+            _uiState.update {
+                it.copy(
+                    localModelLoadMessage = refusal,
+                    modelStatus = localService.currentStatus(configuredPath = path, error = refusal)
+                )
+            }
+            pushDiagnostics()
+            return
+        }
+        // A Settings load is the newest local intent and supersedes any
+        // pending picker load: the old job is cancelled, its generation is
+        // invalidated, and only this request may publish its result.
+        supersedePendingLocalLoad()
+        val requestId = localModelLoadGate.begin()
+        _uiState.update { it.copy(localModelLoadPendingPath = null, localModelLoadMessage = null) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = loadLocalModelPath(path)
+            if (!localModelLoadGate.isCurrent(requestId)) return@launch
+            localModelLoadGate.clearIfCurrent(requestId)
             _uiState.update { state ->
                 state.copy(
                     modelStatus = result.getOrElse {
@@ -1119,13 +1613,83 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
             pushDiagnostics()
         }
+        localModelLoadJob = job
+        job.start()
+    }
+
+    // Shared load path for Settings "Load model" and picker selection: marks
+    // the model loading, times and logs the attempt, and returns the service
+    // result. Callers own the final modelStatus/selection update.
+    private suspend fun loadLocalModelPath(path: String): Result<ModelStatus> {
+        _uiState.update { it.copy(modelStatus = localService.currentStatus(configuredPath = path, loading = true)) }
+        val t0 = System.currentTimeMillis()
+        val result = localService.loadModel(path, _uiState.value.useGpu)
+        lastModelLoadMs = System.currentTimeMillis() - t0
+        Log.i("FRIDAY", "MODEL: ${result.fold(onSuccess = { "loaded" }, onFailure = { "failed: ${it.javaClass.simpleName}" })} in $lastModelLoadMs ms (${path.substringAfterLast('/')})")
+        return result
     }
 
     fun unloadModel() {
-        viewModelScope.launch {
-            val status = localService.unload()
-            _uiState.update { it.copy(modelStatus = status.copy(configuredPath = it.modelPathInput)) }
+        // Unload supersedes any pending local load so its completion cannot
+        // publish a ready status after the unload. It is itself a pending
+        // gated operation: beginning a gate request and publishing an
+        // unloading status blocks local sends, regenerate, and memory
+        // extraction until the unload settles, instead of leaving the
+        // status ready while the engine is being closed underneath them.
+        supersedePendingLocalLoad()
+        val requestId = localModelLoadGate.begin()
+        _uiState.update {
+            it.copy(
+                localModelLoadPendingPath = null,
+                localModelLoadMessage = null,
+                modelStatus = ModelStatus(
+                    configuredPath = it.modelPathInput,
+                    resolvedPath = it.modelStatus.resolvedPath,
+                    isReady = false,
+                    isLoading = true,
+                    statusText = "Unloading model..."
+                )
+            )
         }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val status = localService.unload()
+                // A newer load, remote selection, or unload supersedes this
+                // request and wins; a stale unload publishes nothing.
+                if (!localModelLoadGate.isCurrent(requestId)) return@launch
+                localModelLoadGate.clearIfCurrent(requestId)
+                _uiState.update {
+                    it.copy(
+                        localModelLoadPendingPath = null,
+                        localModelLoadMessage = null,
+                        modelStatus = status.copy(configuredPath = it.modelPathInput)
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!localModelLoadGate.isCurrent(requestId)) return@launch
+                localModelLoadGate.clearIfCurrent(requestId)
+                // The service refuses to unload while a generation (reply
+                // or memory extraction) is active and leaves the engine
+                // loaded. Report that with a sanitized visible message and
+                // restore the truthful loaded status, never the raw error.
+                Log.w("FRIDAY", "MODEL: unload failed: ${e.javaClass.simpleName}")
+                _uiState.update {
+                    it.copy(
+                        localModelLoadPendingPath = null,
+                        localModelLoadMessage = LOCAL_MODEL_UNLOAD_FAILED_MESSAGE,
+                        modelStatus = localService.currentStatus(
+                            configuredPath = it.modelPathInput,
+                            error = LOCAL_MODEL_UNLOAD_FAILED_MESSAGE
+                        )
+                    )
+                }
+            }
+            pushDiagnostics()
+        }
+        localModelLoadJob = job
+        job.start()
     }
 
     private fun cancelActiveGeneration(markStopped: Boolean) {
@@ -1143,6 +1707,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val hadStreaming = state.sessions.any { s -> s.messages.any { it.isStreaming } }
                 state.copy(
                     isGenerating = false,
+                    nextMessageConfigPending = false,
                     metrics = state.metrics.copy(finishedAtMs = System.currentTimeMillis()),
                     sessions = state.sessions.map { session ->
                         session.copy(
@@ -1165,6 +1730,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun regenerateLastResponse() {
         if (_uiState.value.isGenerating || _uiState.value.isMemoryBusy) return
+        if (isLocalLoadSendBlocked()) {
+            _uiState.update { it.copy(localModelLoadMessage = localBusySendMessage()) }
+            return
+        }
         cancelActiveGeneration(markStopped = false)
         val session = _uiState.value.activeSession ?: return
         val lastAssistantIdx = session.messages.indexOfLast { it.role == ChatRole.ASSISTANT }
@@ -1365,12 +1934,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelEdit() {
-        _uiState.update { it.copy(editingMessageId = null) }
+        _uiState.update { it.copy(editingMessageId = null, input = "") }
     }
 
     fun sendMessage() {
         val prompt = _uiState.value.input.trim()
         if (prompt.isBlank() || _uiState.value.isGenerating || _uiState.value.isMemoryBusy) return
+        // Never generate from a local engine while a load is pending: the
+        // load closes the previous engine, so a send here could race it.
+        // Reject the send, keep the draft intact for a retry, and say why.
+        if (isLocalLoadSendBlocked()) {
+            _uiState.update { it.copy(localModelLoadMessage = localBusySendMessage()) }
+            return
+        }
         cancelActiveGeneration(markStopped = false)
 
         var stateNow = _uiState.value
@@ -1448,11 +2024,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         activeGenerationId = myId
         val start = System.currentTimeMillis()
-        val modeLabel = if (_uiState.value.inferenceMode == InferenceMode.REMOTE_API) "remote" else "local"
-        val modelName = if (_uiState.value.inferenceMode == InferenceMode.REMOTE_API) {
-            _uiState.value.apiConfig.model.ifBlank { "remote-api" }
+        // Snapshot the active configuration before the request starts. Provider,
+        // model, and thinking changes made while this request runs are applied
+        // to the next message instead of mutating the in-flight request.
+        val modeSnapshot = _uiState.value.inferenceMode
+        val apiConfigSnapshot = _uiState.value.apiConfig
+        val localStatusSnapshot = _uiState.value.modelStatus
+        val localLoadPendingSnapshot =
+            modeSnapshot == InferenceMode.LOCAL &&
+                (localModelLoadGate.hasPending() ||
+                    _uiState.value.localModelLoadPendingPath != null ||
+                    localStatusSnapshot.isLoading)
+        val localBusyMessageSnapshot =
+            if (localStatusSnapshot.statusText.startsWith("Unloading model")) {
+                LOCAL_MODEL_UNLOADING_SEND_MESSAGE
+            } else {
+                LOCAL_MODEL_LOADING_SEND_MESSAGE
+            }
+        val modeLabel = if (modeSnapshot == InferenceMode.REMOTE_API) "remote" else "local"
+        val modelName = if (modeSnapshot == InferenceMode.REMOTE_API) {
+            apiConfigSnapshot.model.ifBlank { "remote-api" }
         } else {
-            _uiState.value.modelStatus.resolvedPath?.substringAfterLast('/') ?: "local-model"
+            localStatusSnapshot.resolvedPath?.substringAfterLast('/') ?: "local-model"
         }
         val generationSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
         val personaConfigSnapshot = _uiState.value.personaConfig
@@ -1464,9 +2057,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(metrics = GenerationMetrics(startedAtMs = start, modelName = modelName, mode = modeLabel)) }
         Log.i("FRIDAY", "GEN: start mode=$modeLabel model=$modelName history=${history.size}")
         generationJob = viewModelScope.launch {
-            val mode = _uiState.value.inferenceMode
-            val apiConfig = _uiState.value.apiConfig
-            val localStatus = _uiState.value.modelStatus
+            val mode = modeSnapshot
+            val apiConfig = apiConfigSnapshot
+            val localStatus = localStatusSnapshot
+            val localLoadPending = localLoadPendingSnapshot
             var first = true
             var chunks = 0
             var terminalHandled = false
@@ -1477,6 +2071,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             appendToAssistant(sessionId, assistantId, "Remote API mode is selected but no endpoint is configured. Open Settings and add an API base URL (and optional key/model).", done = true, error = true)
                         } else if (!isValidEndpointUrl(apiConfig.baseUrl)) {
                             appendToAssistant(sessionId, assistantId, "Remote API endpoint URL is invalid or not secure. Use a full https:// URL (e.g. https://api.example.com/v1). Cleartext http:// is not allowed.", done = true, error = true)
+                        } else if (apiConfig.providerId != ApiProviderId.CUSTOM && apiConfig.apiKey.isBlank()) {
+                            val providerName = ApiProviderCatalog.preset(apiConfig.providerId).displayName
+                            appendToAssistant(sessionId, assistantId, "Add an API key for $providerName in Settings, or switch to Local before sending.", done = true, error = true)
                         } else {
                             val reply = apiService.generateReply(prompt, history, apiConfig, persona, memories)
                             val now = System.currentTimeMillis()
@@ -1488,6 +2085,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 appendToAssistant(sessionId, assistantId, reply.ifBlank { "(empty response)" }, done = true, error = false)
                                 maybeSpeakReply(reply, assistantId)
                             }
+                        }
+                    }
+                    localLoadPending || localStatus.isLoading -> {
+                        // Defense in depth: sendMessage and regenerate reject
+                        // while a load is pending, but never generate from an
+                        // engine that a pending load is about to close.
+                        if (isActiveGeneration(myId)) {
+                            _uiState.update { it.copy(metrics = it.metrics.copy(finishedAtMs = System.currentTimeMillis(), outputChars = localBusyMessageSnapshot.length, chunkCount = 1)) }
+                        }
+                        if (isActiveGeneration(myId)) {
+                            appendToAssistant(sessionId, assistantId, localBusyMessageSnapshot, done = true, error = true)
                         }
                     }
                     localStatus.isReady -> {
@@ -1540,7 +2148,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     val current = _uiState.value.sessions.flatMap { it.messages }.firstOrNull { it.id == assistantId }
                     val stopped = current?.content?.ifBlank { "(stopped)" } ?: "(stopped)"
                     _uiState.update { state ->
-                        if (isActiveGeneration(myId)) state.copy(metrics = state.metrics.copy(finishedAtMs = System.currentTimeMillis(), outputChars = stopped.length, chunkCount = chunks), isGenerating = false) else state
+                        if (isActiveGeneration(myId)) state.copy(metrics = state.metrics.copy(finishedAtMs = System.currentTimeMillis(), outputChars = stopped.length, chunkCount = chunks), isGenerating = false, nextMessageConfigPending = false) else state
                     }
                     if (current?.isStreaming != false) {
                         appendToAssistant(sessionId, assistantId, stopped, done = true, error = false)
@@ -1571,7 +2179,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (!terminalHandled && isActiveGeneration(myId)) {
                     activeGenerationId = 0L
                     generationJob = null
-                    _uiState.update { it.copy(isGenerating = false) }
+                    _uiState.update { it.copy(isGenerating = false, nextMessageConfigPending = false) }
                     persistChats()
                 }
                 if (isActiveGeneration(myId) || terminalHandled) {

@@ -78,7 +78,6 @@ object RemoteErrorPolicy {
             if (isErrorShapedResponse(trimmed)) {
                 throw SanitizedRemoteException(RESPONSE_PARSE_FAILED)
             }
-            if (ResponseParser.hasRecognizedSseSuccessEvent(trimmed)) return
             return
         }
 
@@ -175,9 +174,10 @@ object RemoteErrorPolicy {
         // same payload also contains partial or cumulative assistant content.
         if (hasErrorDetail(json)) return true
 
-        val hasTopLevelMessage = hasNonBlankString(json, "message") &&
+        val hasRecognizedContent = ResponseParser.hasRecognizedJsonContent(json)
+        val hasTopLevelMessage = !hasRecognizedContent && hasNonBlankString(json, "message") &&
             !isBenignText(json.optString("message"))
-        val hasTopLevelMsg = hasNonBlankString(json, "msg") &&
+        val hasTopLevelMsg = !hasRecognizedContent && hasNonBlankString(json, "msg") &&
             !isBenignText(json.optString("msg"))
         return hasTopLevelMessage || hasTopLevelMsg
     }
@@ -215,6 +215,7 @@ object RemoteErrorPolicy {
             }
             is JSONObject -> {
                 if (hasExplicitFatalMarker(value)) return true
+                if (isBenignStatusDetail(value)) return false
                 if (isExplicitBenignDetail(value)) return false
 
                 val message = structuredMessage(value)
@@ -267,6 +268,12 @@ object RemoteErrorPolicy {
 
         val message = structuredMessage(json)
         return message != null && isBenignText(message)
+    }
+
+    private fun isBenignStatusDetail(json: JSONObject): Boolean {
+        val status = (nonNullValue(json, "status") as? String)?.trim()?.lowercase()
+        if (status in recognizedBenignDetailTypes) return true
+        return json.has("ok") && json.optBoolean("ok", false)
     }
 
     private fun structuredMessage(json: JSONObject): String? =

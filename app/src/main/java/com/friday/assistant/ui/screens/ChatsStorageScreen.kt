@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -52,6 +53,7 @@ import com.friday.assistant.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 
 /**
  * Chats & storage sub-page: session identity (rename), data controls
@@ -88,8 +90,17 @@ internal fun ChatsStorageScreen(
                 runCatching {
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         val maxBytes = 10L * 1024L * 1024L
-                        val bytes = input.readBytes()
-                        if (bytes.size.toLong() > maxBytes) null else bytes.toString(Charsets.UTF_8)
+                        val output = ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > maxBytes) return@use null
+                            output.write(buffer, 0, read)
+                        }
+                        output.toString(Charsets.UTF_8.name())
                     }
                 }.getOrNull()
             }
@@ -140,6 +151,7 @@ internal fun ChatsStorageScreen(
     }
 
     Scaffold(
+        modifier = Modifier.imePadding(),
         containerColor = ObsidianVoid,
         topBar = {
             Column(
