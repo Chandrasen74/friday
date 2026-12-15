@@ -63,8 +63,8 @@ import kotlinx.coroutines.withContext
 internal fun ChatsStorageScreen(
     state: ChatUiState,
     onBack: () -> Unit,
-    onClearCurrentChat: () -> Unit,
-    onClearAllChats: () -> Unit,
+    onClearCurrentChat: (onResult: (Boolean) -> Unit) -> Unit,
+    onClearAllChats: (onResult: (Boolean) -> Unit) -> Unit,
     onExportChats: () -> String,
     onImportChats: (String) -> Boolean,
     onRenameSession: (String, String) -> Unit
@@ -106,8 +106,13 @@ internal fun ChatsStorageScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showClearCurrentDialog = false
-                    onClearCurrentChat()
-                    Toast.makeText(context, "Current chat cleared", Toast.LENGTH_SHORT).show()
+                    onClearCurrentChat { succeeded ->
+                        Toast.makeText(
+                            context,
+                            if (succeeded) "Current chat cleared" else "Failed to clear current chat",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }) { Text("Clear") }
             },
             dismissButton = { TextButton(onClick = { showClearCurrentDialog = false }) { Text("Cancel") } }
@@ -121,8 +126,13 @@ internal fun ChatsStorageScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showClearAllDialog = false
-                    onClearAllChats()
-                    Toast.makeText(context, "All chats cleared", Toast.LENGTH_SHORT).show()
+                    onClearAllChats { succeeded ->
+                        Toast.makeText(
+                            context,
+                            if (succeeded) "All chats cleared" else "Failed to clear all chats",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }) { Text("Clear all") }
             },
             dismissButton = { TextButton(onClick = { showClearAllDialog = false }) { Text("Cancel") } }

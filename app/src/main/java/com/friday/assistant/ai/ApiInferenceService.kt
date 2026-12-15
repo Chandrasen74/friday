@@ -7,11 +7,17 @@ import com.friday.assistant.data.ChatMessage
 import com.friday.assistant.data.ChatRole
 import com.friday.assistant.data.MemoryContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 
 class ApiInferenceService(private val appContext: Context) {
@@ -79,18 +85,25 @@ class ApiInferenceService(private val appContext: Context) {
             }
             conn = connection
             val body = buildRequestBody(endpoint, prompt, history, config, systemPrompt, memories)
-            connection.outputStream.use { os ->
-                os.write(body.toString().toByteArray(Charsets.UTF_8))
-            }
+            val (code, text) = runCancellableConnection(connection) {
+                connection.outputStream.use { os ->
+                    os.write(body.toString().toByteArray(Charsets.UTF_8))
+                }
 
-            val code = connection.responseCode
-            RemoteRequestPolicy.rejectRedirects(code, connection.getHeaderField("Location"))
-            val stream = if (code in 200..299) connection.inputStream else (connection.errorStream ?: connection.inputStream)
-            val text = if (code in 200..299) {
-                ResponseParser.readBounded(stream)
-            } else {
-                runCatching { ResponseParser.readBounded(stream) }.getOrDefault("")
+                val responseCode = connection.responseCode
+                val stream = if (responseCode in 200..299) {
+                    connection.inputStream
+                } else {
+                    connection.errorStream ?: connection.inputStream
+                }
+                val responseText = if (responseCode in 200..299) {
+                    ResponseParser.readBounded(stream)
+                } else {
+                    runCatching { ResponseParser.readBounded(stream) }.getOrDefault("")
+                }
+                responseCode to responseText
             }
+            RemoteRequestPolicy.rejectRedirects(code, connection.getHeaderField("Location"))
             if (code !in 200..299) {
                 val failureMessage = RemoteErrorPolicy.httpFailureMessage(code, text)
                 Log.w("FRIDAY", "API: HTTP $code")
@@ -110,93 +123,145 @@ class ApiInferenceService(private val appContext: Context) {
         }
     }
 
-    private fun resolveEndpoint(baseUrl: String): String {
-        val raw = baseUrl.trim()
-        val u = raw.trimEnd('/')
-        val lower = u.lowercase()
-        return when {
-            lower.endsWith("/chat/completions") -> u
-            lower.endsWith("/api/chat") -> u
-            lower.endsWith("/api/generate") -> u
-            lower.endsWith("/v1/messages") -> u
-            lower.endsWith("/completions") -> u
-            lower.endsWith("/responses") -> u
-            lower.endsWith("/v1") -> "$u/chat/completions"
-            // if user provided a path (likely full endpoint), respect it
-            u.removePrefix("https://").removePrefix("http://").contains("/") -> u
-            else -> "$u/v1/chat/completions"
-        }
-    }
-
-    private fun buildRequestBody(
-        endpoint: String,
-        prompt: String,
-        history: List<ChatMessage>,
-        config: ApiEndpointConfig,
-        systemPrompt: String,
-        memories: List<String>
-    ): JSONObject {
-        val lower = endpoint.lowercase()
-        val filteredHistory = history.filter { it.role == ChatRole.USER || it.role == ChatRole.ASSISTANT }.takeLast(12)
-        val system = buildSystemText(systemPrompt, memories)
-        return when {
-            lower.endsWith("/api/generate") -> JSONObject().apply {
-                if (config.model.isNotBlank()) put("model", config.model.trim())
-                put("prompt", buildPromptTranscript(prompt, filteredHistory, system))
-                put("stream", false)
-            }
-            lower.endsWith("/api/chat") -> JSONObject().apply {
-                if (config.model.isNotBlank()) put("model", config.model.trim())
-                put("messages", buildMessagesJson(prompt, filteredHistory, system))
-                put("stream", false)
-            }
-            lower.endsWith("/v1/messages") -> JSONObject().apply {
-                if (config.model.isNotBlank()) put("model", config.model.trim()) else put("model", "claude")
-                put("max_tokens", 1024)
-                put("system", system)
-                val msgs = JSONArray()
-                filteredHistory.forEach { m ->
-                    val role = if (m.role == ChatRole.USER) "user" else "assistant"
-                    msgs.put(JSONObject().put("role", role).put("content", m.content))
-                }
-                msgs.put(JSONObject().put("role", "user").put("content", prompt))
-                put("messages", msgs)
-            }
-            else -> JSONObject().apply {
-                if (config.model.isNotBlank()) put("model", config.model.trim())
-                put("messages", buildMessagesJson(prompt, filteredHistory, system))
-                put("stream", false)
-                put("temperature", 0.3)
-            }
-        }
-    }
-
-    private fun buildSystemText(systemPrompt: String, memories: List<String>): String = buildString {
-        append(systemPrompt.trim().ifBlank { com.friday.assistant.data.PersonaConfig.DEFAULT_PERSONA_PROMPT })
-        append(MemoryContext.render(memories))
-    }
-
-    private fun buildMessagesJson(prompt: String, history: List<ChatMessage>, system: String): JSONArray {
-        val messages = JSONArray()
-        messages.put(JSONObject().put("role", "system").put("content", system))
-        history.forEach { m ->
-            val role = if (m.role == ChatRole.USER) "user" else "assistant"
-            messages.put(JSONObject().put("role", role).put("content", m.content))
-        }
-        messages.put(JSONObject().put("role", "user").put("content", prompt))
-        return messages
-    }
-
-    private fun buildPromptTranscript(prompt: String, history: List<ChatMessage>, system: String): String = buildString {
-        append(system.trim()).append("\n\n")
-        history.forEach { m ->
-            val role = if (m.role == ChatRole.USER) "User" else "Assistant"
-            append(role).append(": ").append(m.content.trim()).append("\n")
-        }
-        append("User: ").append(prompt.trim()).append("\nAssistant:")
-    }
-
     companion object {
+        internal suspend fun <T> runCancellableConnection(
+            connection: HttpURLConnection,
+            block: () -> T
+        ): T {
+            val callerContext = currentCoroutineContext()
+            return suspendCancellableCoroutine { continuation ->
+                continuation.invokeOnCancellation {
+                    runCatching { connection.disconnect() }
+                }
+                CoroutineScope(callerContext).launch(Dispatchers.IO) {
+                    try {
+                        val result = runInterruptible { block() }
+                        if (continuation.isActive) {
+                            continuation.resumeWith(Result.success(result))
+                        }
+                    } catch (failure: Throwable) {
+                        if (continuation.isActive) {
+                            continuation.resumeWith(Result.failure(failure))
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun endpointPath(endpoint: String): String {
+            val uri = runCatching { URI(endpoint) }.getOrNull()
+            return uri?.rawPath
+                ?: endpoint.substringBefore('?').substringBefore('#')
+        }
+
+        internal fun buildRequestBody(
+            endpoint: String,
+            prompt: String,
+            history: List<ChatMessage>,
+            config: ApiEndpointConfig,
+            systemPrompt: String,
+            memories: List<String>
+        ): JSONObject {
+            val lower = endpointPath(endpoint).lowercase()
+            val filteredHistory = history.filter { it.role == ChatRole.USER || it.role == ChatRole.ASSISTANT }.takeLast(12)
+            val system = buildSystemText(systemPrompt, memories)
+            return when {
+                lower.endsWith("/api/generate") -> JSONObject().apply {
+                    if (config.model.isNotBlank()) put("model", config.model.trim())
+                    put("prompt", buildPromptTranscript(prompt, filteredHistory, system))
+                    put("stream", false)
+                }
+                lower.endsWith("/api/chat") -> JSONObject().apply {
+                    if (config.model.isNotBlank()) put("model", config.model.trim())
+                    put("messages", buildMessagesJson(prompt, filteredHistory, system))
+                    put("stream", false)
+                }
+                lower.endsWith("/v1/messages") -> JSONObject().apply {
+                    if (config.model.isNotBlank()) put("model", config.model.trim()) else put("model", "claude")
+                    put("max_tokens", 1024)
+                    put("system", system)
+                    val msgs = JSONArray()
+                    filteredHistory.forEach { m ->
+                        val role = if (m.role == ChatRole.USER) "user" else "assistant"
+                        msgs.put(JSONObject().put("role", role).put("content", m.content))
+                    }
+                    msgs.put(JSONObject().put("role", "user").put("content", prompt))
+                    put("messages", msgs)
+                }
+                else -> JSONObject().apply {
+                    if (config.model.isNotBlank()) put("model", config.model.trim())
+                    put("messages", buildMessagesJson(prompt, filteredHistory, system))
+                    put("stream", false)
+                    put("temperature", 0.3)
+                }
+            }
+        }
+
+        private fun buildSystemText(systemPrompt: String, memories: List<String>): String = buildString {
+            append(systemPrompt.trim().ifBlank { com.friday.assistant.data.PersonaConfig.DEFAULT_PERSONA_PROMPT })
+            append(MemoryContext.render(memories))
+        }
+
+        private fun buildMessagesJson(prompt: String, history: List<ChatMessage>, system: String): JSONArray {
+            val messages = JSONArray()
+            messages.put(JSONObject().put("role", "system").put("content", system))
+            history.forEach { m ->
+                val role = if (m.role == ChatRole.USER) "user" else "assistant"
+                messages.put(JSONObject().put("role", role).put("content", m.content))
+            }
+            messages.put(JSONObject().put("role", "user").put("content", prompt))
+            return messages
+        }
+
+        private fun buildPromptTranscript(prompt: String, history: List<ChatMessage>, system: String): String = buildString {
+            append(system.trim()).append("\n\n")
+            history.forEach { m ->
+                val role = if (m.role == ChatRole.USER) "User" else "Assistant"
+                append(role).append(": ").append(m.content.trim()).append("\n")
+            }
+            append("User: ").append(prompt.trim()).append("\nAssistant:")
+        }
+
+        internal fun resolveEndpoint(baseUrl: String): String {
+            val raw = baseUrl.trim()
+            val uri = try {
+                URI(raw)
+            } catch (_: Exception) {
+                throw IllegalArgumentException("Endpoint URL must be an absolute https:// URL with a valid host.")
+            }
+            val scheme = uri.scheme?.lowercase()?.takeIf { it == "https" }
+                ?: throw IllegalArgumentException("Endpoint URL must be an absolute https:// URL with a valid host.")
+            if (uri.host.isNullOrBlank()) {
+                throw IllegalArgumentException("Endpoint URL must be an absolute https:// URL with a valid host.")
+            }
+            if (uri.userInfo != null || uri.rawAuthority.orEmpty().contains('@')) {
+                throw IllegalArgumentException("Endpoint URL must be an absolute https:// URL with a valid host.")
+            }
+            val authority = uri.rawAuthority?.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Endpoint URL must be an absolute https:// URL with a valid host.")
+            val path = uri.rawPath.orEmpty().trimEnd('/')
+            val lowerPath = path.lowercase()
+            val resolvedPath = when {
+                lowerPath.endsWith("/chat/completions") -> path
+                lowerPath.endsWith("/api/chat") -> path
+                lowerPath.endsWith("/api/generate") -> path
+                lowerPath.endsWith("/v1/messages") -> path
+                lowerPath.endsWith("/completions") -> path
+                lowerPath.endsWith("/responses") -> path
+                lowerPath.endsWith("/v1") -> "$path/chat/completions"
+                path.isNotEmpty() -> path
+                else -> "/v1/chat/completions"
+            }
+            val query = uri.rawQuery?.takeIf { it.isNotEmpty() }
+            return buildString {
+                append("$scheme://$authority$resolvedPath")
+                if (query != null) {
+                    append('?')
+                    append(query)
+                }
+            }
+        }
+
         internal fun parseSuccessfulResponse(responseBody: String): String {
             return try {
                 RemoteErrorPolicy.requireSuccessfulResponse(responseBody)
