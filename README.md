@@ -35,23 +35,24 @@ F.R.I.D.A.Y is an on-device-first personal assistant for Android inspired by Ton
 
 ## Screenshots
 
-Real app UI used in the reel, captured at 1080x2400.
+F.R.I.D.A.Y v0.10.1, captured from the release APK on an Android 14 (API 34) emulator at 1080x2400. Sample conversations and replies use synthetic test content.
 
-| Home | Models | Compose |
+| Chat | Navigation drawer | Conversation search |
 | --- | --- | --- |
-| <img src="pieces/friday-v092-demo/assets/01_home.png" width="240" alt="F.R.I.D.A.Y home screen" /> | <img src="pieces/friday-v092-demo/assets/02_models.png" width="240" alt="F.R.I.D.A.Y model picker" /> | <img src="pieces/friday-v092-demo/assets/03_compose_typed.png" width="240" alt="F.R.I.D.A.Y compose screen with typed message" /> |
+| <img src="screenshots/chat-v0.10.1.png" width="240" alt="F.R.I.D.A.Y chat with a synthetic assistant reply" /> | <img src="screenshots/drawer-v0.10.1.png" width="240" alt="F.R.I.D.A.Y navigation drawer with incognito, search, templates, and settings" /> | <img src="screenshots/conversation-search-v0.10.1.png" width="240" alt="F.R.I.D.A.Y conversation search results" /> |
 
-| Streaming reply | Telemetry HUD | Settings |
+| Chat templates | Settings | Storage and diagnostics |
 | --- | --- | --- |
-| <img src="pieces/friday-v092-demo/assets/04_stream_b.png" width="240" alt="F.R.I.D.A.Y streaming reply" /> | <img src="pieces/friday-v092-demo/assets/06_hud.png" width="240" alt="F.R.I.D.A.Y telemetry HUD" /> | <img src="pieces/friday-v092-demo/assets/08_settings.png" width="240" alt="F.R.I.D.A.Y settings" /> |
-
-More frames and review sheets in the [demo reel docs](pieces/friday-v092-demo/).
+| <img src="screenshots/chat-templates-v0.10.1.png" width="240" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.10.1.png" width="240" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-storage-v0.10.1.png" width="240" alt="F.R.I.D.A.Y voice, memory, storage, and diagnostics settings" /> |
 
 ## Features
 
 - **Local inference (LiteRT-LM):** on-device text generation using `com.google.ai.edge.litertlm:litertlm-android` with preloaded models bundled in the APK: `litert-community/Qwen3-0.6B` (`Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm`, default, CPU-oriented) plus `litert-community/granite-4.0-h-350m` int8 and fp16 variants. Models are copied to device storage on first launch.
 - **Remote API inference:** configurable endpoint/key/model with mode switching (Local / Remote API), flexible endpoint handling (OpenAI-compatible, Ollama-style, and custom paths), and endpoint testing.
 - **Chat experience:** streaming responses, markdown rendering, stop generation, regenerate, edit and resend, copy messages, and generation metrics (TTFT, total time, estimated tokens/sec, chars/sec, output stats) shown live in the status line while streaming.
+- **Conversation search:** search locally stored chat titles and completed user or assistant messages from the navigation drawer, with match counts and context snippets.
+- **Incognito chat:** start a session that is not persisted on the device. Memory use and memory extraction are disabled for incognito sessions; Remote API mode still sends content to the configured remote provider.
+- **Chat templates:** use built-in prompts for summarizing, rewriting, explaining, extracting action items, drafting email, and reviewing code. Templates can be searched, applied to the composer, and custom templates can be created, edited, or deleted.
 - **Voice input:** microphone button composes prompts with on-device speech recognition, with a toast fallback when no speech service is available.
 - **Spoken replies (TTS):** optional "Speak replies" setting reads assistant responses aloud; each reply has a speaker toggle to play or stop it.
 - **Sessions and storage:** local chat persistence (`filesDir`), create/select/delete sessions, rename sessions, clear current/all chats, and export/import chats as JSON.
