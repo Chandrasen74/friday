@@ -2,6 +2,7 @@ package com.friday.assistant.ui
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.res.Configuration
 import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.BackEventCompat
@@ -35,6 +36,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +52,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -62,8 +65,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -103,13 +106,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
@@ -123,6 +127,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -143,6 +148,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.util.lerp
 import androidx.compose.ui.ExperimentalComposeUiApi
 import java.util.Locale
@@ -195,8 +201,11 @@ import com.mikepenz.markdown.m3.Markdown
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private sealed interface AppDestination {
     data object Preparing : AppDestination
@@ -431,13 +440,22 @@ fun FridayApp(viewModel: ChatViewModel) {
                     onRefreshModels = viewModel::refreshAvailableModels,
                     onBackPersona = { viewModel.openPersonaMemory(false) },
                     onBackChats = { viewModel.openChatsStorage(false) },
-                    onClearCurrentChat = {
-                        state.activeSession?.messages?.forEach { telemetryCache.remove(it.id) }
-                        viewModel.clearCurrentSession()
+                    onClearCurrentChat = { onResult ->
+                        val messageIds = state.activeSession?.messages?.map { it.id }.orEmpty()
+                        viewModel.clearCurrentSession { succeeded ->
+                            if (succeeded) {
+                                messageIds.forEach(telemetryCache::remove)
+                            }
+                            onResult(succeeded)
+                        }
                     },
-                    onClearAllChats = {
-                        telemetryCache.clearAll()
-                        viewModel.clearAllChats()
+                    onClearAllChats = { onResult ->
+                        viewModel.clearAllChats { succeeded ->
+                            if (succeeded) {
+                                telemetryCache.clearAll()
+                            }
+                            onResult(succeeded)
+                        }
                     },
                     onExportChats = viewModel::exportChatsJson,
                     onImportChats = viewModel::importChatsJson,
@@ -755,6 +773,95 @@ private fun StatusPill(status: ModelStatus) {
     }
 }
 
+private const val CHAT_LAYOUT_READY_TIMEOUT_MS = 5_000L
+
+private data class ChatViewportSnapshot(
+    val isScrolling: Boolean,
+    val isDragged: Boolean,
+    val firstVisibleIndex: Int,
+    val isNearBottom: Boolean,
+    val viewportSize: IntSize
+)
+
+private data class ChatListLayoutSnapshot(
+    val itemCount: Int,
+    val viewportSize: IntSize,
+    val visibleMessageIds: Set<String>
+)
+
+private fun chatBottomItemIndex(messageCount: Int): Int = messageCount + 1
+
+internal data class ChatLatestMessageRevision(
+    val id: String,
+    val content: String
+)
+
+internal fun latestChatMessageRevision(messages: List<ChatMessage>): ChatLatestMessageRevision? {
+    val latest = messages.lastOrNull() ?: return null
+    return ChatLatestMessageRevision(id = latest.id, content = latest.content)
+}
+
+internal fun hasLatestChatMessageChanged(
+    previous: ChatLatestMessageRevision?,
+    current: ChatLatestMessageRevision?
+): Boolean = previous != current
+
+internal fun requiresChatSessionAnchor(
+    initializedSessionId: String,
+    currentSessionId: String,
+    pendingAnchorSessionId: String?
+): Boolean = initializedSessionId != currentSessionId || pendingAnchorSessionId != null
+
+internal fun shouldFollowAfterConfigurationRestore(
+    configurationRestoreVersion: Long,
+    consumedConfigurationRestoreVersion: Long,
+    contentChangedSinceRestore: Boolean
+): Boolean = configurationRestoreVersion == consumedConfigurationRestoreVersion ||
+    contentChangedSinceRestore
+
+private fun chatLatestAssistantItemIndex(messages: List<ChatMessage>): Int {
+    val messagePosition = messages
+        .indexOfLast { it.role == ChatRole.ASSISTANT }
+        .takeIf { it >= 0 }
+        ?: messages.lastIndex
+    return messagePosition + 1
+}
+
+private suspend fun awaitChatListLayout(
+    listState: LazyListState,
+    minimumItemCount: Int,
+    previousViewportSize: IntSize? = null,
+    expectedMessageIds: Set<String> = emptySet()
+): Boolean {
+    val ready = withTimeoutOrNull(CHAT_LAYOUT_READY_TIMEOUT_MS) {
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            ChatListLayoutSnapshot(
+                itemCount = layout.totalItemsCount,
+                viewportSize = layout.viewportSize,
+                visibleMessageIds = layout.visibleItemsInfo
+                    .mapNotNull { it.key as? String }
+                    .toSet()
+            )
+        }.first { layout ->
+            layout.itemCount >= minimumItemCount &&
+                layout.viewportSize.width > 0 &&
+                layout.viewportSize.height > 0 &&
+                when {
+                    expectedMessageIds.isNotEmpty() -> {
+                        layout.visibleMessageIds.any { it in expectedMessageIds }
+                    }
+                    previousViewportSize != null -> {
+                        layout.viewportSize != previousViewportSize
+                    }
+                    else -> true
+                }
+        }
+        true
+    }
+    return ready == true
+}
+
 @Composable
 private fun ChatScreen(
     state: ChatUiState,
@@ -781,8 +888,53 @@ private fun ChatScreen(
 ) {
     val session = state.activeSession
     val reducedMotion = rememberReducedMotion()
-    val listState = remember(session?.id) { androidx.compose.foundation.lazy.LazyListState() }
+    val configuration = LocalConfiguration.current
+    val currentOrientation = configuration.orientation
+    val currentWidthDp = configuration.screenWidthDp
+    val currentHeightDp = configuration.screenHeightDp
+    val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val isListDragged by listState.interactionSource.collectIsDraggedAsState()
+    var userScrollActive by remember { mutableStateOf(false) }
+    var programmaticScrollVersion by remember { mutableStateOf(0L) }
+    var userScrollProgrammaticVersion by remember { mutableStateOf(0L) }
+    var restoredSessionId by remember { mutableStateOf<String?>(null) }
+    var restoredSessionRevision by remember { mutableStateOf<ChatLatestMessageRevision?>(null) }
+    var pendingSessionContentSuppression by remember { mutableStateOf(false) }
+    var pendingScrollAnchor by remember { mutableStateOf(false) }
+    var pendingAnchorSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingConfigurationRestore by remember { mutableStateOf(false) }
+    var configurationRestoreVersion by remember { mutableStateOf(0L) }
+    var consumedConfigurationRestoreVersion by remember { mutableStateOf(0L) }
+    var configurationRestoredRevision by remember { mutableStateOf<ChatLatestMessageRevision?>(null) }
+    var initializedSessionId by rememberSaveable { mutableStateOf("") }
+    var savedListFirstVisibleIndex by rememberSaveable { mutableStateOf(0) }
+    var savedWasNearBottom by rememberSaveable { mutableStateOf(false) }
+    var savedViewportWidth by rememberSaveable { mutableStateOf(-1) }
+    var savedViewportHeight by rememberSaveable { mutableStateOf(-1) }
+    var savedOrientation by rememberSaveable { mutableStateOf(currentOrientation) }
+    var savedWidthDp by rememberSaveable { mutableStateOf(currentWidthDp) }
+    var savedHeightDp by rememberSaveable { mutableStateOf(currentHeightDp) }
+    var listPositionReady by remember { mutableStateOf(false) }
+    var composerFocused by remember { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val landscapeImeBottomSpacer = with(density) {
+        listState.layoutInfo.viewportSize.height.toDp()
+    }.coerceAtLeast(12.dp)
+    val configurationDiffers = savedOrientation != currentOrientation ||
+        savedWidthDp != currentWidthDp ||
+        savedHeightDp != currentHeightDp
+    val currentConfigurationDiffers by rememberUpdatedState(configurationDiffers)
+    val isLandscape = currentOrientation == Configuration.ORIENTATION_LANDSCAPE
+    val collapseHeaderForComposer = isLandscape && (composerFocused || imeVisible)
     val messages = session?.messages.orEmpty()
+    val currentMessages by rememberUpdatedState(messages)
+    val currentChatSessionId = session?.id.orEmpty()
+    val sessionAnchorRequired = requiresChatSessionAnchor(
+        initializedSessionId = initializedSessionId,
+        currentSessionId = currentChatSessionId,
+        pendingAnchorSessionId = pendingAnchorSessionId
+    )
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     // Durable telemetry store: survives process death and cold boots, so
@@ -792,14 +944,6 @@ private fun ChatScreen(
     // Currently inspected generation for the Telemetry HUD sheet; null when
     // the modal is closed.
     var hudMetrics by remember { mutableStateOf<SavedGenerationMetrics?>(null) }
-    val isNearBottom by remember {
-        derivedStateOf {
-            val layout = listState.layoutInfo
-            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
-            val total = layout.totalItemsCount
-            total == 0 || lastVisible >= total - 2
-        }
-    }
     var prevMessageCount by remember(session?.id) { mutableStateOf(messages.size) }
 
     // Per-message generation telemetry: captured the moment an assistant
@@ -810,39 +954,343 @@ private fun ChatScreen(
         mutableStateMapOf<String, SavedGenerationMetrics>()
     }
 
-    LaunchedEffect(session?.id) {
-        if (messages.isNotEmpty()) {
-            listState.scrollToItem(messages.size + 1)
+    LaunchedEffect(session?.id, currentOrientation, currentWidthDp, currentHeightDp) {
+        val sessionId = session?.id.orEmpty()
+        if (sessionAnchorRequired) {
+            // A session anchor owns the list until its final-spacer scroll is
+            // committed. Do not record this session as initialized before the
+            // cancellable wait and scroll, or a configuration change could
+            // restart the effect in the wrong branch. The explicit pending
+            // target also distinguishes returning to an already initialized
+            // session while another session's anchor is still pending.
+            pendingAnchorSessionId = sessionId
+            pendingScrollAnchor = true
+            pendingConfigurationRestore = false
+            consumedConfigurationRestoreVersion = configurationRestoreVersion
+            configurationRestoredRevision = null
+            pendingSessionContentSuppression = true
+            userScrollActive = false
+            awaitChatListLayout(
+                listState = listState,
+                minimumItemCount = currentMessages.size + 2,
+                expectedMessageIds = currentMessages.mapTo(mutableSetOf()) { it.id }
+            )
+            val anchorMessages = currentMessages
+            programmaticScrollVersion += 1
+            listState.scrollToItem(chatBottomItemIndex(anchorMessages.size))
+            savedWasNearBottom = true
+            initializedSessionId = sessionId
+            restoredSessionId = sessionId
+            restoredSessionRevision = latestChatMessageRevision(anchorMessages)
+        } else {
+            // Activity recreation restores initializedSessionId with
+            // rememberSaveable, but the non-saveable baseline is recreated.
+            // Reinitialize it so later content updates can still follow.
+            if (restoredSessionId != sessionId) {
+                restoredSessionId = sessionId
+                restoredSessionRevision = latestChatMessageRevision(currentMessages)
+                pendingSessionContentSuppression = false
+            }
+            pendingScrollAnchor = true
+            if (configurationDiffers) {
+                userScrollActive = false
+                // Keep the configuration anchor authoritative until its scroll
+                // is committed. The follow effects must not consume messages
+                // while this one-shot restoration owns the position.
+                pendingConfigurationRestore = true
+                configurationRestoreVersion += 1
+                // The saved near-bottom state and first visible item come from the
+                // pre-configuration layout. Restore exactly one policy: follow the
+                // latest assistant when the user was at the bottom, otherwise keep
+                // their first visible item.
+                if (currentMessages.isNotEmpty()) {
+                    val restoreWasNearBottom = savedWasNearBottom
+                    val previousViewportSize = if (
+                        savedViewportWidth >= 0 && savedViewportHeight >= 0
+                    ) {
+                        IntSize(savedViewportWidth, savedViewportHeight)
+                    } else {
+                        null
+                    }
+                    awaitChatListLayout(
+                        listState = listState,
+                        minimumItemCount = currentMessages.size + 2,
+                        previousViewportSize = previousViewportSize
+                    )
+                    val anchorMessages = currentMessages
+                    configurationRestoredRevision = latestChatMessageRevision(anchorMessages)
+                    val maxRestorableIndex = chatBottomItemIndex(anchorMessages.size)
+                    programmaticScrollVersion += 1
+                    if (restoreWasNearBottom) {
+                        val targetIndex = if (anchorMessages.isNotEmpty()) {
+                            chatLatestAssistantItemIndex(anchorMessages)
+                        } else {
+                            chatBottomItemIndex(anchorMessages.size)
+                        }
+                        listState.scrollToItem(targetIndex)
+                    } else {
+                        val restoreIndex = savedListFirstVisibleIndex.coerceIn(0, maxRestorableIndex)
+                        listState.scrollToItem(restoreIndex)
+                    }
+                    savedWasNearBottom = restoreWasNearBottom
+                }
+            } else {
+                pendingConfigurationRestore = true
+                configurationRestoreVersion += 1
+                if (session != null) {
+                    awaitChatListLayout(
+                        listState = listState,
+                        minimumItemCount = currentMessages.size + 2
+                    )
+                    val anchorMessages = currentMessages
+                    configurationRestoredRevision = latestChatMessageRevision(anchorMessages)
+                    val maxRestorableIndex = if (anchorMessages.isEmpty()) {
+                        0
+                    } else {
+                        chatBottomItemIndex(anchorMessages.size)
+                    }
+                    val restoreIndex = savedListFirstVisibleIndex.coerceIn(0, maxRestorableIndex)
+                    programmaticScrollVersion += 1
+                    listState.scrollToItem(restoreIndex)
+                }
+            }
         }
-        prevMessageCount = messages.size
+        pendingConfigurationRestore = false
+        pendingScrollAnchor = false
+        pendingAnchorSessionId = null
+        listPositionReady = true
+        savedListFirstVisibleIndex = listState.firstVisibleItemIndex
+        savedViewportWidth = listState.layoutInfo.viewportSize.width
+        savedViewportHeight = listState.layoutInfo.viewportSize.height
+        savedOrientation = currentOrientation
+        savedWidthDp = currentWidthDp
+        savedHeightDp = currentHeightDp
+        prevMessageCount = currentMessages.size
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isEmpty()) {
+    LaunchedEffect(listState, currentOrientation, currentWidthDp, currentHeightDp) {
+        var wasScrolling = false
+        var wasDragged = false
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val lastVisibleIndex = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val totalItemCount = layout.totalItemsCount
+            ChatViewportSnapshot(
+                isScrolling = listState.isScrollInProgress,
+                isDragged = isListDragged,
+                firstVisibleIndex = listState.firstVisibleItemIndex,
+                isNearBottom = totalItemCount > 0 && lastVisibleIndex >= totalItemCount - 2,
+                viewportSize = layout.viewportSize
+            )
+        }
+            .distinctUntilChanged()
+            .collect { viewportSnapshot ->
+                if (viewportSnapshot.isDragged && !wasDragged) {
+                    userScrollActive = true
+                    userScrollProgrammaticVersion = programmaticScrollVersion
+                }
+                if (listPositionReady && !currentConfigurationDiffers && !pendingScrollAnchor) {
+                    savedListFirstVisibleIndex = viewportSnapshot.firstVisibleIndex
+                    savedViewportWidth = viewportSnapshot.viewportSize.width
+                    savedViewportHeight = viewportSnapshot.viewportSize.height
+                    // Update the follow-latest intent only after an actual user
+                    // scroll settles. A programmatic scroll between the drag and
+                    // its settle invalidates that pending update.
+                    val genuineUserSettlement = userScrollActive &&
+                        wasScrolling &&
+                        !viewportSnapshot.isDragged &&
+                        !viewportSnapshot.isScrolling &&
+                        programmaticScrollVersion == userScrollProgrammaticVersion
+                    if (genuineUserSettlement) {
+                        savedWasNearBottom = viewportSnapshot.isNearBottom
+                        userScrollActive = false
+                    } else if (!viewportSnapshot.isDragged && !viewportSnapshot.isScrolling) {
+                        // A drag at an edge may never enter scroll progress, or
+                        // a programmatic scroll superseded its settlement.
+                        userScrollActive = false
+                    }
+                }
+                wasScrolling = viewportSnapshot.isScrolling
+                wasDragged = viewportSnapshot.isDragged
+            }
+    }
+
+    LaunchedEffect(
+        messages.size,
+        imeVisible,
+        isLandscape,
+        configurationRestoreVersion,
+        pendingScrollAnchor,
+        pendingConfigurationRestore,
+        listPositionReady,
+        currentConfigurationDiffers,
+        savedWasNearBottom,
+        userScrollActive,
+        isListDragged,
+        session?.id,
+        initializedSessionId,
+        restoredSessionId,
+        pendingAnchorSessionId,
+        sessionAnchorRequired
+    ) {
+        val currentMessageCount = currentMessages.size
+        if (currentMessageCount == 0) {
             prevMessageCount = 0
-        } else if (messages.size != prevMessageCount) {
-            listState.animateScrollToItem(messages.size + 1)
-            prevMessageCount = messages.size
+            return@LaunchedEffect
+        }
+        if (currentMessageCount == prevMessageCount) {
+            return@LaunchedEffect
+        }
+        if (
+            pendingScrollAnchor ||
+            sessionAnchorRequired ||
+            !listPositionReady ||
+            currentConfigurationDiffers ||
+            pendingConfigurationRestore ||
+            restoredSessionId != session?.id.orEmpty() ||
+            !savedWasNearBottom ||
+            userScrollActive ||
+            isListDragged
+        ) {
+            // Keep the count pending. The effect is keyed by every gate above,
+            // so it retries when an anchor or gesture settles.
+            return@LaunchedEffect
+        }
+        val targetIndex = if (isLandscape && imeVisible) {
+            chatLatestAssistantItemIndex(currentMessages)
+        } else {
+            chatBottomItemIndex(currentMessages.size)
+        }
+        programmaticScrollVersion += 1
+        listState.animateScrollToItem(targetIndex)
+        prevMessageCount = currentMessageCount
+    }
+
+    LaunchedEffect(
+        session?.id,
+        messages.lastOrNull()?.id,
+        messages.lastOrNull()?.content,
+        messages.lastOrNull()?.isStreaming,
+        imeVisible,
+        isLandscape,
+        pendingScrollAnchor,
+        pendingConfigurationRestore,
+        listPositionReady,
+        configurationDiffers,
+        configurationRestoreVersion,
+        savedWasNearBottom,
+        userScrollActive,
+        isListDragged,
+        initializedSessionId,
+        restoredSessionId,
+        pendingAnchorSessionId,
+        sessionAnchorRequired
+    ) {
+        val currentSessionId = session?.id.orEmpty()
+        if (restoredSessionId != currentSessionId) {
+            // The session restoration has not established its anchor yet.
+            return@LaunchedEffect
+        }
+        // Configuration restoration exclusively owns the first post-change
+        // position. Do not let this follow effect race it with a different
+        // bottom target.
+        if (
+            pendingScrollAnchor ||
+            sessionAnchorRequired ||
+            !listPositionReady ||
+            currentConfigurationDiffers ||
+            pendingConfigurationRestore
+        ) {
+            return@LaunchedEffect
+        }
+        val contentChangedSinceConfigurationRestore = hasLatestChatMessageChanged(
+            previous = configurationRestoredRevision,
+            current = latestChatMessageRevision(messages)
+        )
+        if (!shouldFollowAfterConfigurationRestore(
+                configurationRestoreVersion = configurationRestoreVersion,
+                consumedConfigurationRestoreVersion = consumedConfigurationRestoreVersion,
+                contentChangedSinceRestore = contentChangedSinceConfigurationRestore
+            )
+        ) {
+            consumedConfigurationRestoreVersion = configurationRestoreVersion
+            return@LaunchedEffect
+        }
+        consumedConfigurationRestoreVersion = configurationRestoreVersion
+        if (pendingSessionContentSuppression) {
+            val contentChangedSinceRestore = hasLatestChatMessageChanged(
+                previous = restoredSessionRevision,
+                current = latestChatMessageRevision(messages)
+            )
+            if (!contentChangedSinceRestore) {
+                // This is the session-switch emission itself. Keep the guard
+                // armed for the first genuine content update.
+                return@LaunchedEffect
+            }
+            // Suppress the first real content update after the session switch.
+            // The final-spacer anchor remains authoritative.
+            pendingSessionContentSuppression = false
+            return@LaunchedEffect
+        }
+        if (userScrollActive || isListDragged) return@LaunchedEffect
+        if (currentMessages.isNotEmpty() && savedWasNearBottom) {
+            val targetIndex = if (isLandscape && imeVisible) {
+                chatLatestAssistantItemIndex(currentMessages)
+            } else {
+                chatBottomItemIndex(currentMessages.size)
+            }
+            programmaticScrollVersion += 1
+            listState.scrollToItem(targetIndex)
         }
     }
 
-    LaunchedEffect(messages.lastOrNull()?.id, messages.lastOrNull()?.content, messages.lastOrNull()?.isStreaming) {
-        if (messages.isNotEmpty() && isNearBottom) {
-            listState.scrollToItem(messages.size + 1)
+    LaunchedEffect(
+        imeVisible,
+        composerFocused,
+        listPositionReady,
+        isLandscape,
+        pendingScrollAnchor,
+        pendingConfigurationRestore,
+        currentConfigurationDiffers,
+        sessionAnchorRequired,
+        restoredSessionId,
+        savedWasNearBottom,
+        userScrollActive,
+        isListDragged
+    ) {
+        if (!listPositionReady || !isLandscape || !imeVisible || !composerFocused) {
+            return@LaunchedEffect
         }
+        if (
+            pendingScrollAnchor ||
+            pendingConfigurationRestore ||
+            currentConfigurationDiffers ||
+            sessionAnchorRequired ||
+            restoredSessionId != session?.id.orEmpty()
+        ) {
+            return@LaunchedEffect
+        }
+        if (!savedWasNearBottom || currentMessages.isEmpty()) return@LaunchedEffect
+        if (userScrollActive || isListDragged) return@LaunchedEffect
+
+        programmaticScrollVersion += 1
+        listState.scrollToItem(chatLatestAssistantItemIndex(currentMessages))
     }
 
     Scaffold(
+        modifier = Modifier.imePadding(),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TelemetryHeader(
-                sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: "New session",
-                onMenu = onMenu,
-                onNew = onNew,
-                onRegenerate = if (session != null) onRegenerate else null,
-                regenerateEnabled = !state.isGenerating && !state.isMemoryBusy,
-                onLogoPositioned = onLogoPositioned
-            )
+            if (!collapseHeaderForComposer) {
+                TelemetryHeader(
+                    sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: "New session",
+                    onMenu = onMenu,
+                    onNew = onNew,
+                    onRegenerate = if (session != null) onRegenerate else null,
+                    regenerateEnabled = !state.isGenerating && !state.isMemoryBusy,
+                    onLogoPositioned = onLogoPositioned
+                )
+            }
         },
         bottomBar = {
             if (session != null) {
@@ -864,7 +1312,10 @@ private fun ChatScreen(
                         onValueChange = onInputChange,
                         onSend = onSend,
                         onStop = onStop,
-                        onMic = onMic
+                        onMic = onMic,
+                        onFocusedChange = { focused ->
+                            composerFocused = focused
+                        }
                     )
                 }
             }
@@ -1004,7 +1455,13 @@ private fun ChatScreen(
                         }
                     )
                 }
-                item { Spacer(Modifier.height(12.dp)) }
+                item {
+                    Spacer(
+                        Modifier.height(
+                            if (isLandscape && imeVisible) landscapeImeBottomSpacer else 12.dp
+                        )
+                    )
+                }
             }
         }
     }
@@ -1632,7 +2089,8 @@ private fun ComposerBar(
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
-    onMic: () -> Unit
+    onMic: () -> Unit,
+    onFocusedChange: (Boolean) -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
     val composerShape = RoundedCornerShape(26.dp)
@@ -1653,7 +2111,6 @@ private fun ComposerBar(
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.background)
             .navigationBarsPadding()
-            .imePadding()
     ) {
         Row(
             modifier = Modifier
@@ -1715,7 +2172,10 @@ private fun ComposerBar(
                         cursorBrush = SolidColor(StarkCyanPrimary),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onFocusChanged { focused = it.isFocused }
+                            .onFocusChanged {
+                                focused = it.isFocused
+                                onFocusedChange(it.isFocused)
+                            }
                             .padding(horizontal = 18.dp, vertical = 14.dp),
                         maxLines = 6
                     )

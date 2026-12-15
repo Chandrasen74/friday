@@ -2,38 +2,148 @@
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+internal fun interface ChatFileReplacer {
+    fun replace(source: File, target: File): Boolean
+}
+
+private fun replaceFileAtomically(source: File, target: File): Boolean {
+    return try {
+        Files.move(
+            source.toPath(),
+            target.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE
+        )
+        true
+    } catch (_: Exception) {
+        replaceWithFallback(source, target)
+    }
+}
+
+private fun replaceWithFallback(source: File, target: File): Boolean {
+    return try {
+        Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        true
+    } catch (_: Exception) {
+        runCatching { source.delete() }
+        false
+    }
+}
+
+internal class ChatPersistenceOrder {
+    private val lock = Any()
+    private var nextClearId = 0L
+    private var latestClearId: Long? = null
+    private val pendingClears = mutableMapOf<Long, CompletableDeferred<Unit>>()
+
+    fun beginClear(): Long = synchronized(lock) {
+        val clearId = ++nextClearId
+        latestClearId = clearId
+        pendingClears[clearId] = CompletableDeferred()
+        clearId
+    }
+
+    fun latestClearId(): Long? = synchronized(lock) { latestClearId }
+
+    /**
+     * A save captures the latest clear id when it is requested. If another
+     * clear starts later, that newer clear must win even when the older save
+     * reaches the filesystem first.
+     */
+    fun isSaveSuperseded(capturedClearId: Long?): Boolean =
+        synchronized(lock) { latestClearId != capturedClearId }
+
+    fun completeClear(clearId: Long) {
+        val completion = synchronized(lock) { pendingClears.remove(clearId) }
+        completion?.complete(Unit)
+    }
+
+    suspend fun awaitClear(clearId: Long?) {
+        if (clearId == null) return
+        val completion = synchronized(lock) { pendingClears[clearId] } ?: return
+        completion.await()
+    }
+}
+
+data class ChatStoreLoadResult(
+    val sessions: List<ChatSession>,
+    val activeSessionId: String?,
+    val requiresPersistence: Boolean,
+    val persistencePoint: Long? = null
+)
 
 class ChatStore(filesDir: File, cacheDir: File) {
-    private val file = File(filesDir, "friday_chats.json")
-    private val legacyCacheFile = File(cacheDir, "friday_chats.json")
-    private val tmpFile = File(filesDir, "friday_chats.json.tmp")
-    private val lock = Any()
+    private val filesDirectory = filesDir
+    private val file = File(filesDir, CHAT_FILE_NAME)
+    private val legacyCacheFile = File(cacheDir, CHAT_FILE_NAME)
+    private val tmpFile = File(filesDir, "$TEMP_FILE_PREFIX${UUID.randomUUID()}")
+    private var fileReplacer: ChatFileReplacer = ChatFileReplacer { source, target ->
+        replaceFileAtomically(source, target)
+    }
+    private val state = sharedStateFor(file)
+    private val lock = state.lock
+    internal val persistenceOrder = state.persistenceOrder
+    internal val persistenceCoordinator = state.persistenceCoordinator
 
     constructor(context: Context) : this(context.filesDir, context.cacheDir)
 
-    fun load(): Pair<List<ChatSession>, String?> {
+    internal constructor(
+        filesDir: File,
+        cacheDir: File,
+        fileReplacer: ChatFileReplacer
+    ) : this(filesDir, cacheDir) {
+        this.fileReplacer = fileReplacer
+    }
+
+    fun load(): ChatStoreLoadResult = runBlocking {
+        persistenceCoordinator.runLoad { persistencePoint ->
+            loadUncoordinated(persistencePoint)
+        }
+    }
+
+    private fun loadUncoordinated(persistencePoint: Long?): ChatStoreLoadResult {
         val source = synchronized(lock) {
             when {
                 file.exists() -> file
                 legacyCacheFile.exists() -> legacyCacheFile
                 else -> null
             }
-        } ?: return emptyList<ChatSession>() to null
+        } ?: return ChatStoreLoadResult(
+            sessions = emptyList(),
+            activeSessionId = null,
+            requiresPersistence = false,
+            persistencePoint = persistencePoint
+        )
         return try {
             val text = synchronized(lock) { source.readText() }
             val parsed = parseSessionsJson(text)
-            if (source == legacyCacheFile && parsed.first.isNotEmpty()) {
-                runCatching { save(parsed.first, parsed.second ?: parsed.first.first().id) }
-            }
-            parsed
+            val recovered = GenerationInterruptionPolicy.interruptSessions(parsed.first)
+            val recoveredInterruptedMessage = recovered != parsed.first
+            val shouldMigrateLegacyCache = source == legacyCacheFile && recovered.isNotEmpty()
+            ChatStoreLoadResult(
+                sessions = recovered,
+                activeSessionId = parsed.second,
+                requiresPersistence = recoveredInterruptedMessage || shouldMigrateLegacyCache,
+                persistencePoint = persistencePoint
+            )
         } catch (e: Exception) {
             Log.w("FRIDAY", "STORE: failed to load chats: ${e.javaClass.simpleName}")
-            emptyList<ChatSession>() to null
+            ChatStoreLoadResult(
+                sessions = emptyList(),
+                activeSessionId = null,
+                requiresPersistence = false,
+                persistencePoint = persistencePoint
+            )
         }
     }
 
@@ -41,7 +151,12 @@ class ChatStore(filesDir: File, cacheDir: File) {
         try {
             val obj = toJson(sessions, activeSessionId)
             tmpFile.writeText(obj.toString())
-            replaceAtomically(tmpFile, file)
+            if (!replaceAtomically(tmpFile, file)) {
+                runCatching { tmpFile.delete() }
+                false
+            } else {
+                true
+            }
         } catch (e: Exception) {
             Log.w("FRIDAY", "STORE: failed to save chats: ${e.javaClass.simpleName}")
             runCatching { tmpFile.delete() }
@@ -67,7 +182,8 @@ class ChatStore(filesDir: File, cacheDir: File) {
     fun parseImport(json: String): Pair<List<ChatSession>, String?> {
         return try {
             if (json.length > 5_000_000) return emptyList<ChatSession>() to null
-            parseSessionsJson(json)
+            val parsed = parseSessionsJson(json)
+            GenerationInterruptionPolicy.interruptSessions(parsed.first) to parsed.second
         } catch (e: Exception) {
             Log.w("FRIDAY", "STORE: failed to parse import: ${e.javaClass.simpleName}")
             emptyList<ChatSession>() to null
@@ -75,8 +191,34 @@ class ChatStore(filesDir: File, cacheDir: File) {
     }
 
     fun clear(): Boolean = synchronized(lock) {
+        deleteFiles(
+            (listOf(file, legacyCacheFile) + temporaryFiles())
+                .distinctBy { it.absolutePath }
+        )
+    }
+
+    /**
+     * Atomically replaces the live snapshot with an empty one before removing
+     * legacy and temporary files. This leaves a durable cleared state without
+     * introducing a separate tombstone store.
+     */
+    fun clearAndPersistEmptyState(): Boolean = synchronized(lock) {
+        if (!save(emptyList(), "")) return false
+        val cleanupSucceeded = deleteFiles(
+            (listOf(legacyCacheFile) + temporaryFiles())
+                .distinctBy { it.absolutePath }
+        )
+        if (!cleanupSucceeded) {
+            runCatching {
+                Log.w("FRIDAY", "STORE: durable clear succeeded but legacy cleanup failed")
+            }
+        }
+        true
+    }
+
+    private fun deleteFiles(targets: List<File>): Boolean {
         var deletionFailed = false
-        listOf(file, legacyCacheFile, tmpFile).forEach { target ->
+        targets.forEach { target ->
             try {
                 if (target.exists() && !target.delete()) {
                     deletionFailed = true
@@ -85,25 +227,15 @@ class ChatStore(filesDir: File, cacheDir: File) {
                 deletionFailed = true
             }
         }
-        val fileAbsent = try {
-            !file.exists()
-        } catch (_: Exception) {
-            deletionFailed = true
-            false
+        val allTargetsAbsent = targets.all { target ->
+            try {
+                !target.exists()
+            } catch (_: Exception) {
+                deletionFailed = true
+                false
+            }
         }
-        val legacyCacheAbsent = try {
-            !legacyCacheFile.exists()
-        } catch (_: Exception) {
-            deletionFailed = true
-            false
-        }
-        val tmpAbsent = try {
-            !tmpFile.exists()
-        } catch (_: Exception) {
-            deletionFailed = true
-            false
-        }
-        !deletionFailed && fileAbsent && legacyCacheAbsent && tmpAbsent
+        return !deletionFailed && allTargetsAbsent
     }
 
     private fun toJson(sessions: List<ChatSession>, activeSessionId: String): JSONObject {
@@ -117,6 +249,7 @@ class ChatStore(filesDir: File, cacheDir: File) {
                         .put("id", m.id)
                         .put("role", m.role.name)
                         .put("content", m.content)
+                        .put("isStreaming", m.isStreaming)
                         .put("isError", m.isError)
                         .put("timestamp", m.timestamp)
                 )
@@ -153,14 +286,23 @@ class ChatStore(filesDir: File, cacheDir: File) {
             for (j in 0 until msgsArr.length()) {
                 val m = msgsArr.optJSONObject(j) ?: continue
                 val role = runCatching { ChatRole.valueOf(m.optString("role", "ASSISTANT")) }.getOrDefault(ChatRole.ASSISTANT)
-                val content = m.optString("content", "").trim()
-                if (content.isBlank()) continue
+                val isStreaming = m.optBoolean("isStreaming", false)
+                val rawContent = m.optString("content", "")
+                val content = if (isStreaming) rawContent else rawContent.trim()
+                if (content.isBlank() && !isStreaming) continue
+                val persistedContent = if (
+                    isStreaming || content.endsWith(GenerationInterruptionPolicy.INTERRUPTED_NOTICE)
+                ) {
+                    content
+                } else {
+                    content.take(20000)
+                }
                 messages.add(
                     ChatMessage(
                         id = m.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
                         role = role,
-                        content = content.take(20000),
-                        isStreaming = false,
+                        content = persistedContent,
+                        isStreaming = isStreaming,
                         isError = m.optBoolean("isError", false),
                         timestamp = m.optLong("timestamp", System.currentTimeMillis()).let { if (it <= 0L) System.currentTimeMillis() else it }
                     )
@@ -183,27 +325,32 @@ class ChatStore(filesDir: File, cacheDir: File) {
         return sessions to resolvedActive
     }
 
-    private fun replaceAtomically(tmp: File, target: File): Boolean {
-        return try {
-            Files.move(
-                tmp.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE
-            )
-            true
-        } catch (_: Exception) {
-            replaceWithFallback(tmp, target)
-        }
+    private fun replaceAtomically(tmp: File, target: File): Boolean =
+        fileReplacer.replace(tmp, target)
+
+    private fun temporaryFiles(): List<File> {
+        val listed = filesDirectory.listFiles { candidate ->
+            candidate.name == LEGACY_TEMP_FILE_NAME || candidate.name.startsWith(TEMP_FILE_PREFIX)
+        }?.toList().orEmpty()
+        return (listed + tmpFile).distinctBy { it.absolutePath }
     }
 
-    private fun replaceWithFallback(tmp: File, target: File): Boolean {
-        return try {
-            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            true
-        } catch (_: Exception) {
-            runCatching { tmp.delete() }
-            false
+    companion object {
+        private const val CHAT_FILE_NAME = "friday_chats.json"
+        private const val LEGACY_TEMP_FILE_NAME = "friday_chats.json.tmp"
+        private const val TEMP_FILE_PREFIX = "friday_chats.json.tmp."
+
+        private class SharedState {
+            val lock = Any()
+            val persistenceOrder = ChatPersistenceOrder()
+            val persistenceCoordinator = ChatPersistenceCoordinator(persistenceOrder)
+        }
+
+        private val sharedStates = ConcurrentHashMap<String, SharedState>()
+
+        private fun sharedStateFor(file: File): SharedState {
+            val key = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+            return sharedStates.computeIfAbsent(key) { SharedState() }
         }
     }
 }

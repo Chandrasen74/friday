@@ -98,9 +98,9 @@ class ResponseParserTest {
     @Test
     fun parse_capsJoinedAndCumulativeSseResponses() {
         val joined = listOf(
-            "data: {\"choices\":[{\"message\":{\"content\":\"${"A".repeat(80)}\"}}]}",
-            "data: {\"choices\":[{\"message\":{\"content\":\"${"B".repeat(80)}\"}}]}",
-            "data: {\"choices\":[{\"message\":{\"content\":\"${"C".repeat(80)}\"}}]}"
+            "data: {\"response\":\"${"A".repeat(80)}\"}",
+            "data: {\"response\":\"${"B".repeat(80)}\"}",
+            "data: {\"response\":\"${"C".repeat(80)}\"}"
         ).joinToString("\n")
         assertRecognizedBranch(joined, limit = 100)
 
@@ -109,6 +109,78 @@ class ResponseParserTest {
             "data: {\"choices\":[{\"message\":{\"content\":\"${"A".repeat(120)}\"}}]}"
         ).joinToString("\n")
         assertRecognizedBranch(cumulative, limit = 100)
+    }
+
+    @Test
+    fun parseStrictKeepsLastNonPrefixCumulativeMessageSnapshot() {
+        val body = listOf(
+            "data: {\"choices\":[{\"message\":{\"content\":\"draft\"}}]}",
+            "data: {\"choices\":[{\"message\":{\"content\":\"final\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("final", ResponseParser.parseStrict(body))
+        assertEquals("final", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun parseConcatenatesIncrementalGenericTextEvents() {
+        val body = listOf(
+            "data: {\"text\":\"Hel\"}",
+            "data: {\"text\":\"lo\"}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("Hello", ResponseParser.parseStrict(body))
+        assertEquals("Hello", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun parseDoesNotOverrideExactDeltaConcatenationWithGenericText() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}",
+            "data: {\"text\":\"Generic text snapshot\"}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("Hello", ResponseParser.parseStrict(body))
+        assertEquals("Hello", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun parsePrefersFinalCumulativeSseContentOverDeltaPrefix() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}",
+            "data: {\"choices\":[{\"message\":{\"content\":\"Hello world\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("Hello world", ResponseParser.parseStrict(body))
+        assertEquals("Hello world", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun parseKeepsDeltaAfterAuthoritativeMessageSnapshot() {
+        val body = listOf(
+            "data: {\"choices\":[{\"message\":{\"content\":\"Hello\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("Hello world", ResponseParser.parseStrict(body))
+        assertEquals("Hello world", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun parseStrictPrefersFinalCumulativeSseContentWhenBothAppearInOneEvent() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"},\"message\":{\"content\":\"Hello world\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("Hello world", ResponseParser.parseStrict(body))
+        assertEquals("Hello world", ResponseParser.parse(body))
     }
 
     @Test
@@ -156,6 +228,93 @@ class ResponseParserTest {
     }
 
     @Test
+    fun parseExcludesReasoningOnlyJsonAndSseFallbacks() {
+        val sentinel = "FRIDAY_REASONING_SENTINEL"
+        val json = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": null,
+                    "reasoning_content": "$sentinel"
+                  },
+                  "finish_reason": "length"
+                }
+              ]
+            }
+        """.trimIndent()
+        val sse = listOf(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"$sentinel\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        val parsedJson = ResponseParser.parse(json)
+        val parsedSse = ResponseParser.parse(sse)
+
+        assertEquals("", parsedJson)
+        assertEquals("", parsedSse)
+        assertFalse(parsedJson.contains(sentinel))
+        assertFalse(parsedSse.contains(sentinel))
+    }
+
+    @Test
+    fun parsePrefersVisibleContentAlongsideReasoning() {
+        val sentinel = "FRIDAY_REASONING_SENTINEL"
+        val json = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": "Visible answer",
+                    "reasoning_content": "$sentinel"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = ResponseParser.parse(json)
+
+        assertEquals("Visible answer", parsed)
+        assertFalse(parsed.contains(sentinel))
+    }
+
+    @Test
+    fun parseJoinsPlainTextSseBlocksWithNewline() {
+        val body = listOf(
+            "data: First line",
+            "",
+            "data: Second line"
+        ).joinToString("\n")
+
+        assertEquals("First line\nSecond line", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun parsePreservesWhitespaceOnlyPlainTextSseDataLine() {
+        val body = listOf(
+            "data: First line",
+            "data:   ",
+            "data: Second line"
+        ).joinToString("\n")
+
+        val expected = "First line\n  \nSecond line"
+        assertEquals(expected, ResponseParser.parse(body))
+        assertEquals(expected, ResponseParser.parseStrict(body))
+    }
+
+    @Test
+    fun parseStrictAcceptsPlainTextSseBlocks() {
+        val body = listOf(
+            "data: First line",
+            "",
+            "data: Second line"
+        ).joinToString("\n")
+
+        assertEquals("First line\nSecond line", ResponseParser.parseStrict(body))
+    }
+
+    @Test
     fun parseStrictAcceptsPlainTextAndEveryRecognizedJsonBranch() {
         assertEquals("plain response", ResponseParser.parseStrict("  plain response  "))
 
@@ -180,6 +339,375 @@ class ResponseParserTest {
         bodies.forEach { body ->
             assertEquals(payload, ResponseParser.parseStrict(body))
         }
+    }
+
+    @Test
+    fun parseStrictExtractsNvidiaSseDeltaContentAndPrefersItOverReasoning() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"synthetic reasoning\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"PING\",\"reasoning_content\":\"synthetic final reasoning\"},\"finish_reason\":\"stop\"}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        val parsed = ResponseParser.parseStrict(body)
+
+        assertEquals("PING", parsed)
+        assertFalse(parsed.contains("synthetic reasoning"))
+        assertFalse(parsed.contains("synthetic final reasoning"))
+    }
+
+    @Test
+    fun parseStrictExtractsNvidiaNonStreamingContentAndIgnoresReasoning() {
+        val body = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "role": "assistant",
+                    "content": "PING",
+                    "reasoning_content": "synthetic reasoning"
+                  },
+                  "finish_reason": "stop"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = ResponseParser.parseStrict(body)
+
+        assertEquals("PING", parsed)
+        assertFalse(parsed.contains("synthetic reasoning"))
+    }
+
+    @Test
+    fun parseStrictJoinsNvidiaSseDeltaContentChunks() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"PI\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"NG\"},\"finish_reason\":\"stop\"}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("PING", ResponseParser.parseStrict(body))
+    }
+
+    @Test
+    fun parseStrictPreservesWhitespaceInSseDeltaChunks() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("Hello world!", ResponseParser.parseStrict(body))
+    }
+
+    @Test
+    fun parseStrictJoinsPrefixRelatedDeltaChunksWithoutTreatingThemAsCumulative() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ab\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("aab", ResponseParser.parseStrict(body))
+        assertEquals("aab", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun parseConcatenatesPrefixRelatedLegacyTextEvents() {
+        val body = listOf(
+            "data: {\"text\":\"a\"}",
+            "data: {\"text\":\"ab\"}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("aab", ResponseParser.parseStrict(body))
+        assertEquals("aab", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun sseBlocksJoinMultipleDataLinesIntoOnePayloadAndKeepEventName() {
+        val body = listOf(
+            "event: message",
+            "data: {\"choices\":[{\"delta\":",
+            "data: {\"content\":\"Hello\"}}]}",
+            ""
+        ).joinToString("\n")
+
+        val block = ResponseParser.sseBlocks(body).single()
+
+        assertEquals("message", block.eventName)
+        assertEquals(
+            "{\"choices\":[{\"delta\":\n{\"content\":\"Hello\"}}]}",
+            block.payload
+        )
+    }
+
+    @Test
+    fun parseStrictAcceptsJsonSplitAcrossDataLinesInOneSseEvent() {
+        val body = listOf(
+            "event: message",
+            "data: {\"choices\":[{\"delta\":",
+            "data: {\"content\":\"Hello world\"}}]}",
+            ""
+        ).joinToString("\n")
+
+        assertEquals("Hello world", ResponseParser.parseStrict(body))
+        assertEquals("Hello world", ResponseParser.parse(body))
+    }
+
+    @Test
+    fun sseDataLinesRemoveOnlyOneOptionalLeadingSpace() {
+        val body = listOf(
+            "data: first line  ",
+            "data:  second line"
+        ).joinToString("\n")
+
+        val block = ResponseParser.sseBlocks(body).single()
+
+        assertEquals("first line  \n second line", block.payload)
+    }
+
+    @Test
+    fun parsePreservesSseDataWhitespace() {
+        val body = listOf(
+            "data: first line  ",
+            "data:  second line"
+        ).joinToString("\n")
+
+        assertEquals("first line  \n second line", ResponseParser.parse(body))
+        assertEquals("first line  \n second line", ResponseParser.parseStrict(body))
+    }
+
+    @Test
+    fun parsePreservesTrailingSseDataWhitespace() {
+        val body = "data: answer  "
+
+        assertEquals("answer  ", ResponseParser.parse(body))
+        assertEquals("answer  ", ResponseParser.parseStrict(body))
+    }
+
+    @Test
+    fun sseBlocksKeepSeparateEventsSeparateWhenEachHasOneDataLine() {
+        val body = listOf(
+            "data: {\"text\":\"Hel\"}",
+            "",
+            "data: {\"text\":\"lo\"}",
+            "",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        val blocks = ResponseParser.sseBlocks(body)
+
+        assertEquals(3, blocks.size)
+        assertEquals("{\"text\":\"Hel\"}", blocks[0].payload)
+        assertEquals("{\"text\":\"lo\"}", blocks[1].payload)
+        assertEquals("[DONE]", blocks[2].payload)
+    }
+
+    @Test
+    fun parseRejectsWhitespacePrefixedFatalErrorAfterPartialSseContent() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}",
+            "data:    {\"error\":{\"message\":\"fatal\"}}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parse(body)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
+    }
+
+    @Test
+    fun parseStrictRejectsPartialContentFollowedByFatalSseEvent() {
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}",
+            "data: {\"type\":\"server_error\",\"message\":\"synthetic fatal event\"}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
+    }
+
+    @Test
+    fun parseRejectsFatalSseEventNameAlongsidePartialContent() {
+        val bodies = listOf(
+            listOf(
+                "event: error",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}"
+            ).joinToString("\n"),
+            listOf(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}",
+                "event: error"
+            ).joinToString("\n"),
+            "event: error"
+        )
+
+        bodies.forEach { body ->
+            assertThrows(IllegalArgumentException::class.java) {
+                ResponseParser.parseStrict(body)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                ResponseParser.parse(body)
+            }
+        }
+    }
+
+    @Test
+    fun parseKeepsBenignSseEventContent() {
+        listOf("message", "warning").forEach { eventName ->
+            val body = listOf(
+                "event: $eventName",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Visible answer\"}}]}"
+            ).joinToString("\n")
+
+            assertEquals("Visible answer", ResponseParser.parseStrict(body))
+            assertEquals("Visible answer", ResponseParser.parse(body))
+        }
+    }
+
+    @Test
+    fun parseStrictRejectsFatalFailureSeveritiesAlongsidePartialContent() {
+        listOf("failed", "failure", "exception").forEach { severity ->
+            val body = "data: {\"severity\":\"$severity\",\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}"
+
+            assertThrows(IllegalArgumentException::class.java) {
+                ResponseParser.parseStrict(body)
+            }
+        }
+    }
+
+    @Test
+    fun parseStrictKeepsBenignSeveritiesAlongsidePartialContent() {
+        listOf("warning", "warn", "info", "notice").forEach { severity ->
+            val body = "data: {\"severity\":\"$severity\",\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}]}"
+
+            assertEquals("Partial answer", ResponseParser.parseStrict(body))
+        }
+    }
+
+    @Test
+    fun parseStrictRejectsTopLevelServerErrorAlongsidePartialContent() {
+        val body = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}],\"type\":\"server_error\",\"message\":\"synthetic fatal event\"}"
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
+    }
+
+    @Test
+    fun parseStrictRejectsDetailSeverityErrorAlongsidePartialContent() {
+        val body = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer\"}}],\"detail\":{\"severity\":\"error\",\"message\":\"info\"}}"
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
+    }
+
+    @Test
+    fun parseStrictKeepsLastCumulativeMessageEvent() {
+        val body = listOf(
+            "data: {\"choices\":[{\"message\":{\"content\":\"Hello\"}}]}",
+            "data: {\"choices\":[{\"message\":{\"content\":\"Hello world\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        assertEquals("Hello world", ResponseParser.parseStrict(body))
+    }
+
+    @Test
+    fun parseStrictRejectsStructuredReasoningContentPartWithoutLeakingIt() {
+        val sentinel = "FRIDAY_REASONING_SENTINEL"
+        val body = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": [
+                      {"type": "reasoning", "text": "$sentinel"}
+                    ]
+                  },
+                  "finish_reason": "length"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
+
+        assertFalse(error.message.orEmpty().contains(sentinel))
+    }
+
+    @Test
+    fun parseStrictUsesTextContentPartAndExcludesStructuredReasoningPart() {
+        val sentinel = "FRIDAY_REASONING_SENTINEL"
+        val body = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": [
+                      {"type": "reasoning", "text": "$sentinel"},
+                      {"type": "text", "text": "Visible answer"}
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = ResponseParser.parseStrict(body)
+
+        assertEquals("Visible answer", parsed)
+        assertFalse(parsed.contains(sentinel))
+    }
+
+    @Test
+    fun parseStrictRejectsNvidiaReasoningOnlyJsonWithoutLeakingReasoning() {
+        val sentinel = "FRIDAY_REASONING_SENTINEL"
+        val body = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": null,
+                    "reasoning_content": "$sentinel"
+                  },
+                  "finish_reason": "length"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
+
+        assertFalse(error.message.orEmpty().contains(sentinel))
+    }
+
+    @Test
+    fun parseStrictRejectsNvidiaReasoningOnlySseWithoutLeakingReasoning() {
+        val sentinel = "FRIDAY_REASONING_SENTINEL"
+        val body = listOf(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"$sentinel\"}}]}",
+            "data: [DONE]"
+        ).joinToString("\n")
+
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
+
+        assertFalse(error.message.orEmpty().contains(sentinel))
     }
 
     @Test
@@ -215,7 +743,7 @@ class ResponseParserTest {
     }
 
     @Test
-    fun parseStrictUsesOnlyRecognizedSseSuccessEvent() {
+    fun parseStrictRejectsFatalSseEventBeforeRecognizedSuccessEvent() {
         val sentinel = "FRIDAY_REMOTE_ERROR_SENTINEL"
         val body = listOf(
             "data: {\"foo\":\"bar\"}",
@@ -223,10 +751,9 @@ class ResponseParserTest {
             "data: {\"choices\":[{\"message\":{\"content\":\"valid only\"}}]}"
         ).joinToString("\n")
 
-        val parsed = ResponseParser.parseStrict(body)
-
-        assertEquals("valid only", parsed)
-        assertFalse(parsed.contains(sentinel))
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
     }
 
     @Test
@@ -281,7 +808,7 @@ class ResponseParserTest {
     }
 
     @Test
-    fun parseStrictMixedSseWithNestedBomUsesOnlyRecognizedSuccessEvent() {
+    fun parseStrictMixedSseWithNestedBomRejectsFatalEvent() {
         val sentinel = "FRIDAY_REMOTE_ERROR_SENTINEL"
         val body = listOf(
             "data: {\"foo\":\"bar\"}",
@@ -290,10 +817,9 @@ class ResponseParserTest {
             "\uFEFFdata: [DONE]"
         ).joinToString("\n")
 
-        val parsed = ResponseParser.parseStrict(body)
-
-        assertEquals("valid only", parsed)
-        assertFalse(parsed.contains(sentinel))
+        assertThrows(IllegalArgumentException::class.java) {
+            ResponseParser.parseStrict(body)
+        }
     }
 
     @Test
