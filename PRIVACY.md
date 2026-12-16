@@ -1,6 +1,6 @@
 # Privacy Policy
 
-F.R.I.D.A.Y (version 0.10.1 and later from this repository). Last updated: 2026-12-16.
+F.R.I.D.A.Y (version 0.11.1 and later from this repository). Last updated: 2026-12-16.
 
 F.R.I.D.A.Y is a local-first Android assistant. It has no account system, no ads, and no analytics SDKs. The developer does not operate a server for the app and does not receive your chats, prompts, or API keys. This policy describes what the app stores, what it sends, and to whom.
 
@@ -29,6 +29,8 @@ Uninstalling the app removes its on-device storage. Data already included in a s
 ## Remote API mode
 
 Remote API mode is off unless you configure an endpoint in Settings. When you use it, the app sends the data needed to generate a reply to the endpoint you configured: your prompts, conversation context, and generation settings. The endpoint receives whatever you send in chat. How that provider stores, logs, or uses the data is governed by that provider, not by F.R.I.D.A.Y.
+
+Settings also offers pre-built provider presets that pre-fill the endpoint URL and default model, but content still goes to the configured endpoint.
 
 Remote endpoints are required to use HTTPS. Local inference does not need a network connection.
 
