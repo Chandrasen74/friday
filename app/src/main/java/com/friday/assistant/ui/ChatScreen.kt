@@ -27,7 +27,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -35,6 +37,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -132,6 +135,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -811,13 +817,82 @@ private fun StatusPill(status: ModelStatus) {
 }
 
 private const val CHAT_LAYOUT_READY_TIMEOUT_MS = 5_000L
+private const val MODEL_PICKER_IME_SETTLE_TIMEOUT_MS = 2_500L
+private const val MODEL_PICKER_IME_POLL_INTERVAL_MS = 50L
+private const val MODEL_PICKER_IME_FOCUS_RECOVERY_TIMEOUT_MS = 1_000L
+private const val MODEL_PICKER_FOCUS_SETTLE_DELAY_MS = 120L
+
+/**
+ * Wait for the IME inset to reach exactly zero before presenting the model
+ * picker. A timeout abandons the transition and leaves the picker closed,
+ * which is safer than presenting a sheet over a keyboard inset that never
+ * settled. The timeout callback restores keyboard or switch users to the
+ * model chip so the activation is not silently lost.
+ */
+internal suspend fun waitForZeroImeInset(
+    currentImeInsetPx: () -> Int,
+    timeoutMs: Long = MODEL_PICKER_IME_SETTLE_TIMEOUT_MS,
+    pollIntervalMs: Long = MODEL_PICKER_IME_POLL_INTERVAL_MS,
+    onTimeout: suspend () -> Unit = {}
+): Boolean {
+    val settled = withTimeoutOrNull(timeoutMs) {
+        while (currentImeInsetPx() > 0) {
+            delay(pollIntervalMs)
+        }
+        true
+    } == true
+    if (!settled) onTimeout()
+    return settled
+}
+
+/**
+ * Restore focus after the IME has actually stopped occupying the window. A
+ * focus request made while the hide animation is still active can be cleared
+ * by the IME when that animation completes.
+ */
+internal suspend fun restoreFocusAfterImeSettles(
+    currentImeInsetPx: () -> Int,
+    requestFocus: () -> Unit,
+    timeoutMs: Long = MODEL_PICKER_IME_FOCUS_RECOVERY_TIMEOUT_MS,
+    pollIntervalMs: Long = MODEL_PICKER_IME_POLL_INTERVAL_MS
+) {
+    withTimeoutOrNull(timeoutMs) {
+        while (currentImeInsetPx() > 0) {
+            delay(pollIntervalMs)
+        }
+        true
+    }
+    delay(MODEL_PICKER_FOCUS_SETTLE_DELAY_MS)
+    requestFocus()
+}
+
+/**
+ * Hide the picker sheet without converting coroutine cancellation into an
+ * ordinary failure. Cancellation must stop the close flow so callbacks after
+ * the hide cannot run on a cancelled scope.
+ */
+internal suspend fun hidePickerSheetSafely(hide: suspend () -> Unit) {
+    try {
+        hide()
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (_: Exception) {
+        // The sheet may already be gone. The caller can still finish closing.
+    }
+}
 
 private data class ChatViewportSnapshot(
     val isScrolling: Boolean,
     val isDragged: Boolean,
     val firstVisibleIndex: Int,
+    val firstVisibleItemScrollOffset: Int,
     val isNearBottom: Boolean,
-    val viewportSize: IntSize
+    val hasScrollableOverflow: Boolean,
+    val viewportSize: IntSize,
+    val programmaticScrollVersion: Long,
+    val isProgrammaticScrollActive: Boolean,
+    val userInputScrollVersion: Long,
+    val contentRevision: ChatContentRevision
 )
 
 private data class ChatListLayoutSnapshot(
@@ -855,6 +930,227 @@ internal fun shouldFollowAfterConfigurationRestore(
     contentChangedSinceRestore: Boolean
 ): Boolean = configurationRestoreVersion == consumedConfigurationRestoreVersion ||
     contentChangedSinceRestore
+
+/**
+ * Near-bottom test that stays correct for a last item taller than the
+ * viewport. Index-only checks call the middle of one tall assistant reply
+ * "near bottom" because its index is second to last, so streaming chunks
+ * keep yanking the viewport back down while the user reads higher up.
+ * The final spacer being visible is always near bottom. Otherwise a last
+ * item no taller than the viewport keeps the old within-last-items meaning,
+ * and a taller item counts only once its end is within one viewport below
+ * the fold.
+ */
+internal fun isNearChatBottom(
+    totalItemCount: Int,
+    lastVisibleIndex: Int,
+    lastVisibleItemOffset: Int,
+    lastVisibleItemSize: Int,
+    viewportHeight: Int
+): Boolean {
+    if (totalItemCount <= 0 || lastVisibleIndex < 0) return false
+    if (lastVisibleIndex < totalItemCount - 2) return false
+    if (lastVisibleIndex >= totalItemCount - 1) return true
+    if (viewportHeight <= 0 || lastVisibleItemSize <= viewportHeight) return true
+    val distanceBelowViewport = (lastVisibleItemOffset + lastVisibleItemSize) - viewportHeight
+    return distanceBelowViewport <= viewportHeight
+}
+
+/**
+ * A user scroll commits its follow intent when the gesture has ended and
+ * any fling has settled. [hasUserScrollMovement] is true when the previous
+ * snapshot was dragged or scrolling, which covers a slow drag released
+ * without a fling: the finger pausing before lifting makes the previous
+ * snapshot dragged but not scrolling, and requiring scrolling there used
+ * to drop the intent update so the next stream chunk snapped back down.
+ * A programmatic scroll during the gesture does not invalidate the commit,
+ * because the settled position is read at commit time either way.
+ */
+internal fun shouldCommitUserScrollIntent(
+    userScrollActive: Boolean,
+    hasUserScrollMovement: Boolean,
+    isDragged: Boolean,
+    isScrollInProgress: Boolean
+): Boolean = userScrollActive && hasUserScrollMovement && !isDragged && !isScrollInProgress
+
+/**
+ * Mouse-wheel, switch-access, and other non-drag scrolling do not set the
+ * drag interaction flag. A nested user-input signal is tracked separately
+ * from the list position so a concurrent layout change or programmatic follow
+ * cannot erase a genuine user movement in the same sample. Position deltas
+ * remain a fallback for input paths that do not dispatch nested scroll events.
+ */
+internal fun shouldArmUserScrollIntent(
+    isDragged: Boolean,
+    positionChanged: Boolean,
+    isProgrammaticScroll: Boolean,
+    layoutChanged: Boolean,
+    hasUserInputSignal: Boolean = false
+): Boolean = isDragged ||
+    hasUserInputSignal ||
+    (
+        positionChanged &&
+            !isProgrammaticScroll &&
+            !layoutChanged
+        )
+
+/**
+ * Only direct user input counts as the independent nested-scroll signal.
+ * Fling and programmatic animation events use [NestedScrollSource.SideEffect]
+ * and must not be mistaken for a fresh wheel, switch-access, or key scroll.
+ */
+internal fun isUserInputNestedScroll(
+    source: NestedScrollSource,
+    consumedY: Float
+): Boolean = source == NestedScrollSource.UserInput && consumedY != 0f
+
+/**
+ * A user message is identified by both its stable id and its editable
+ * revision. Sending creates a new id. Editing and resending keeps the id
+ * but changes the content and timestamp. This lets own-send detection work
+ * when the edited history has the same length or is shorter than before.
+ */
+internal data class ChatUserMessageRevision(
+    val id: String,
+    val content: String,
+    val timestamp: Long
+)
+
+internal data class ChatMessageBaseline(
+    val messageCount: Int,
+    val latestUserMessage: ChatUserMessageRevision?
+)
+
+internal fun latestUserMessageRevision(messages: List<ChatMessage>): ChatUserMessageRevision? {
+    val latest = messages.lastOrNull { it.role == ChatRole.USER } ?: return null
+    return ChatUserMessageRevision(
+        id = latest.id,
+        content = latest.content,
+        timestamp = latest.timestamp
+    )
+}
+
+/**
+ * Own-send detection deliberately ignores the message count. A canceled
+ * follow animation can leave a stale count, while an edit can preserve or
+ * truncate the count. Only the latest user message identity and revision
+ * can distinguish those cases from assistant-only content growth.
+ */
+internal fun hasOwnSendSince(
+    previous: ChatMessageBaseline,
+    current: ChatMessageBaseline
+): Boolean {
+    val currentUser = current.latestUserMessage ?: return false
+    val previousUser = previous.latestUserMessage ?: return true
+    return currentUser != previousUser
+}
+
+internal data class ChatContentRevision(
+    val messageCount: Int,
+    val latestMessage: ChatLatestMessageRevision?,
+    val latestUserMessage: ChatUserMessageRevision?
+)
+
+internal fun chatContentRevision(messages: List<ChatMessage>): ChatContentRevision =
+    ChatContentRevision(
+        messageCount = messages.size,
+        latestMessage = latestChatMessageRevision(messages),
+        latestUserMessage = latestUserMessageRevision(messages)
+    )
+
+internal fun shouldShowScrollToLatestButton(
+    hasMessages: Boolean,
+    listPositionReady: Boolean,
+    isRestorePending: Boolean,
+    isAwayFromBottom: Boolean,
+    hasScrollableOverflow: Boolean,
+    isModelPickerOpen: Boolean
+): Boolean = hasMessages &&
+    listPositionReady &&
+    !isRestorePending &&
+    isAwayFromBottom &&
+    hasScrollableOverflow &&
+    !isModelPickerOpen
+
+/**
+ * The latest-assistant-top anchor is only valid while landscape and the IME
+ * are both active. Every other follow target is the final spacer, which is
+ * the true bottom of the chat.
+ */
+internal fun chatFollowTargetIndex(
+    messages: List<ChatMessage>,
+    isLandscape: Boolean,
+    imeVisible: Boolean
+): Int = if (isLandscape && imeVisible) {
+    chatLatestAssistantItemIndex(messages)
+} else {
+    chatBottomItemIndex(messages.size)
+}
+
+/**
+ * The scroll-to-latest action always targets the final spacer. The
+ * latest-assistant-top target is a streaming and IME-resize anchor, not the
+ * true bottom requested by the user.
+ */
+internal fun chatScrollToLatestTargetIndex(messages: List<ChatMessage>): Int =
+    chatBottomItemIndex(messages.size)
+
+/**
+ * Place the final spacer's top at the viewport's bottom edge. The spacer is
+ * still the scroll target, but this negative offset keeps the end of the
+ * latest message visible instead of replacing it with an empty spacer. It
+ * also works when the landscape IME spacer is one viewport tall.
+ */
+internal fun chatBottomScrollOffset(viewportHeight: Int): Int =
+    -viewportHeight.coerceAtLeast(0)
+
+/**
+ * User follow intent is anchored to the latest assistant top while landscape
+ * and the IME are active. Geometric distance from the final spacer can still
+ * report that position as far from the bottom when the reply is taller than
+ * the viewport, but it is not a user request to leave the follow anchor.
+ */
+internal fun isUserAtFollowAnchor(
+    isNearBottom: Boolean,
+    firstVisibleIndex: Int,
+    firstVisibleItemScrollOffset: Int,
+    latestAssistantIndex: Int,
+    isLandscape: Boolean,
+    imeVisible: Boolean
+): Boolean = isNearBottom || (
+    isLandscape &&
+        imeVisible &&
+        firstVisibleIndex == latestAssistantIndex &&
+        firstVisibleItemScrollOffset == 0
+    )
+
+internal fun shouldReanchorOnImeHide(
+    savedWasNearBottom: Boolean,
+    hasActiveUserScroll: Boolean,
+    hasUserScrollIntentAwayFromBottom: Boolean
+): Boolean = savedWasNearBottom &&
+    !hasActiveUserScroll &&
+    !hasUserScrollIntentAwayFromBottom
+
+/**
+ * Bottom target for configuration restoration after a resize. Near-bottom
+ * restoration must land on the final spacer (the true bottom) except in the
+ * landscape plus IME case, where the oversized final spacer exists to hoist
+ * the latest assistant above the keyboard and aligning to that assistant is
+ * the intended anchor. Aligning to the latest assistant in portrait puts
+ * its top at the viewport top and leaves a blank area above the composer
+ * whenever a height-only resize (for example an IME inset change reported
+ * as a screen height change) is misread as a configuration change.
+ */
+internal fun chatRestoreBottomTargetIndex(
+    messages: List<ChatMessage>,
+    isLandscape: Boolean,
+    imeVisible: Boolean
+): Int = if (messages.isNotEmpty()) {
+    chatFollowTargetIndex(messages, isLandscape, imeVisible)
+} else {
+    chatBottomItemIndex(messages.size)
+}
 
 private fun chatLatestAssistantItemIndex(messages: List<ChatMessage>): Int {
     val messagePosition = messages
@@ -941,8 +1237,30 @@ private fun ChatScreen(
     val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     val isListDragged by listState.interactionSource.collectIsDraggedAsState()
     var userScrollActive by remember { mutableStateOf(false) }
+    var isAwayFromBottom by remember { mutableStateOf(false) }
+    var hasUserScrollIntentAwayFromBottom by remember { mutableStateOf(false) }
+    var userInputScrollVersion by remember { mutableStateOf(0L) }
     var programmaticScrollVersion by remember { mutableStateOf(0L) }
-    var userScrollProgrammaticVersion by remember { mutableStateOf(0L) }
+    var programmaticScrollDepth by remember { mutableStateOf(0) }
+    val userScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                if (isUserInputNestedScroll(source, consumed.y)) {
+                    // This signal is independent of layout and programmatic
+                    // scroll state. Arm the user intent immediately so a
+                    // concurrent stream update cannot snap the list back.
+                    userScrollActive = true
+                    userInputScrollVersion += 1
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    val scrollToLatestScope = rememberCoroutineScope()
     var restoredSessionId by remember { mutableStateOf<String?>(null) }
     var restoredSessionRevision by remember { mutableStateOf<ChatLatestMessageRevision?>(null) }
     var pendingSessionContentSuppression by remember { mutableStateOf(false) }
@@ -962,8 +1280,38 @@ private fun ChatScreen(
     var savedHeightDp by rememberSaveable { mutableStateOf(currentHeightDp) }
     var listPositionReady by remember { mutableStateOf(false) }
     var composerFocused by remember { mutableStateOf(false) }
+
+    fun beginProgrammaticScroll() {
+        programmaticScrollVersion += 1
+        programmaticScrollDepth += 1
+    }
+
+    fun endProgrammaticScroll() {
+        programmaticScrollDepth = (programmaticScrollDepth - 1).coerceAtLeast(0)
+    }
+
+    suspend fun scrollProgrammatically(index: Int, scrollOffset: Int = 0) {
+        beginProgrammaticScroll()
+        try {
+            listState.scrollToItem(index, scrollOffset)
+        } finally {
+            endProgrammaticScroll()
+        }
+    }
+
+    suspend fun animateProgrammatically(index: Int, scrollOffset: Int = 0) {
+        beginProgrammaticScroll()
+        try {
+            listState.animateScrollToItem(index, scrollOffset)
+        } finally {
+            endProgrammaticScroll()
+        }
+    }
+
     val density = LocalDensity.current
-    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val imeInsetPx = WindowInsets.ime.getBottom(density)
+    val imeVisible = imeInsetPx > 0
+    val currentImeVisible by rememberUpdatedState(imeVisible)
     val landscapeImeBottomSpacer = with(density) {
         listState.layoutInfo.viewportSize.height.toDp()
     }.coerceAtLeast(12.dp)
@@ -972,9 +1320,26 @@ private fun ChatScreen(
         savedHeightDp != currentHeightDp
     val currentConfigurationDiffers by rememberUpdatedState(configurationDiffers)
     val isLandscape = currentOrientation == Configuration.ORIENTATION_LANDSCAPE
+    val currentIsLandscape by rememberUpdatedState(isLandscape)
     val collapseHeaderForComposer = isLandscape && (composerFocused || imeVisible)
     val messages = session?.messages.orEmpty()
     val currentMessages by rememberUpdatedState(messages)
+    val currentChatLayout = listState.layoutInfo
+    val currentLastVisibleItem = currentChatLayout.visibleItemsInfo.lastOrNull()
+    val isViewportAwayFromBottom = currentMessages.isNotEmpty() &&
+        currentLastVisibleItem != null &&
+        !isNearChatBottom(
+            totalItemCount = currentChatLayout.totalItemsCount,
+            lastVisibleIndex = currentLastVisibleItem.index,
+            lastVisibleItemOffset = currentLastVisibleItem.offset,
+            lastVisibleItemSize = currentLastVisibleItem.size,
+            viewportHeight = currentChatLayout.viewportSize.height
+        ) &&
+        (listState.firstVisibleItemIndex > 0 ||
+            currentLastVisibleItem.index < currentChatLayout.totalItemsCount - 1)
+    val currentLatestUserRevision = latestUserMessageRevision(messages)
+    val currentContentRevision = chatContentRevision(messages)
+    val latestContentRevision by rememberUpdatedState(currentContentRevision)
     val currentChatSessionId = session?.id.orEmpty()
     val sessionAnchorRequired = requiresChatSessionAnchor(
         initializedSessionId = initializedSessionId,
@@ -991,49 +1356,110 @@ private fun ChatScreen(
     // the modal is closed.
     var hudMetrics by remember { mutableStateOf<SavedGenerationMetrics?>(null) }
     var modelPickerOpen by rememberSaveable { mutableStateOf(false) }
+    var modelPickerTransitioning by remember { mutableStateOf(false) }
     val modelSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val modelPickerScope = rememberCoroutineScope()
     val modelKeyboardController = LocalSoftwareKeyboardController.current
+    val chatFocusManager = LocalFocusManager.current
+    val currentImeInsetPx by rememberUpdatedState(imeInsetPx)
     val modelChipFocusRequester = remember { FocusRequester() }
+    fun requestModelChipFocus() {
+        try {
+            modelChipFocusRequester.requestFocus()
+        } catch (_: IllegalStateException) {
+            // The chip may not be attached while the screen is leaving.
+        }
+    }
     fun openModelPicker() {
+        if (modelPickerOpen || modelPickerTransitioning) return
+        modelPickerTransitioning = true
+        // Clear the composer text focus before the sheet opens. Leaving it
+        // focused makes the IME dismissal race the sheet presentation (and
+        // a height-only resize can be misread as a configuration change),
+        // which jumps the viewport and leaves inset residue behind. Wait
+        // for the IME inset to settle at zero, bounded, before opening.
+        chatFocusManager.clearFocus()
+        composerFocused = false
         modelKeyboardController?.hide()
-        modelPickerOpen = true
+        modelPickerScope.launch {
+            try {
+                // Do not present the sheet over a live keyboard inset. A slow
+                // dismissal can take longer than the old 700 ms window, so
+                // wait for the actual inset to reach zero. If it never
+                // settles, restore focus to the model chip so the activation
+                // is not silently lost.
+                val insetSettled = waitForZeroImeInset(
+                    currentImeInsetPx = { currentImeInsetPx },
+                    onTimeout = {
+                        restoreFocusAfterImeSettles(
+                            currentImeInsetPx = { currentImeInsetPx },
+                            requestFocus = { requestModelChipFocus() }
+                        )
+                    }
+                )
+                if (!insetSettled) return@launch
+                modelPickerOpen = true
+            } finally {
+                modelPickerTransitioning = false
+            }
+        }
     }
     // Local model chosen in the picker whose load has not settled yet. The
     // picker stays open while it loads and closes only on a matching loaded
     // model; on failure it stays open showing the failure message.
     var pendingLocalPickerSelection by remember { mutableStateOf<String?>(null) }
     fun closeModelPicker() {
+        if (!modelPickerOpen || modelPickerTransitioning) return
+        modelPickerTransitioning = true
         pendingLocalPickerSelection = null
         modelPickerScope.launch {
-            modelSheetState.hide()
-            modelPickerOpen = false
+            try {
+                hidePickerSheetSafely { modelSheetState.hide() }
+                modelPickerOpen = false
+            } finally {
+                modelPickerTransitioning = false
+            }
             // Requesting focus immediately can be ignored while the sheet is
-            // being removed. Wait a frame for removal to settle first.
+            // being removed. Wait for removal to settle first, and only
+            // restore chip focus if the picker stayed closed meanwhile.
             delay(120)
-            runCatching { modelChipFocusRequester.requestFocus() }
+            if (!modelPickerOpen) {
+                requestModelChipFocus()
+            }
         }
     }
     fun openGenericSettingsFromPicker() {
+        if (modelPickerTransitioning) return
+        modelPickerTransitioning = true
         // Switch to Remote mode first so Settings opens on its Remote section
         // instead of the Local section when entered from Local mode.
         onPrepareRemoteSettings()
         pendingLocalPickerSelection = null
         modelPickerScope.launch {
-            modelSheetState.hide()
-            modelPickerOpen = false
+            try {
+                hidePickerSheetSafely { modelSheetState.hide() }
+                modelPickerOpen = false
+            } finally {
+                modelPickerTransitioning = false
+            }
             onOpenSettings()
         }
     }
     fun openProviderSettingsFromPicker(providerId: ApiProviderId) {
+        if (modelPickerTransitioning) return
+        modelPickerTransitioning = true
         // Select this provider and switch to Remote mode first (credential
         // clearing rules apply inside the ViewModel), so Settings opens on
         // the Remote section for exactly this provider.
         onAddKeyForProvider(providerId)
         pendingLocalPickerSelection = null
         modelPickerScope.launch {
-            modelSheetState.hide()
-            modelPickerOpen = false
+            try {
+                hidePickerSheetSafely { modelSheetState.hide() }
+                modelPickerOpen = false
+            } finally {
+                modelPickerTransitioning = false
+            }
             onOpenSettings()
         }
     }
@@ -1045,7 +1471,14 @@ private fun ChatScreen(
             state.localModelLoadMessage != null -> pendingLocalPickerSelection = null
         }
     }
-    var prevMessageCount by remember(session?.id) { mutableStateOf(messages.size) }
+    var messageBaseline by remember(session?.id) {
+        mutableStateOf(
+            ChatMessageBaseline(
+                messageCount = messages.size,
+                latestUserMessage = currentLatestUserRevision
+            )
+        )
+    }
 
     // Per-message generation telemetry: captured the moment an assistant
     // message finishes streaming, and mirrored into GenerationTelemetryCache
@@ -1077,9 +1510,9 @@ private fun ChatScreen(
                 expectedMessageIds = currentMessages.mapTo(mutableSetOf()) { it.id }
             )
             val anchorMessages = currentMessages
-            programmaticScrollVersion += 1
-            listState.scrollToItem(chatBottomItemIndex(anchorMessages.size))
+            scrollProgrammatically(chatBottomItemIndex(anchorMessages.size))
             savedWasNearBottom = true
+            hasUserScrollIntentAwayFromBottom = false
             initializedSessionId = sessionId
             restoredSessionId = sessionId
             restoredSessionRevision = latestChatMessageRevision(anchorMessages)
@@ -1121,19 +1554,19 @@ private fun ChatScreen(
                     val anchorMessages = currentMessages
                     configurationRestoredRevision = latestChatMessageRevision(anchorMessages)
                     val maxRestorableIndex = chatBottomItemIndex(anchorMessages.size)
-                    programmaticScrollVersion += 1
                     if (restoreWasNearBottom) {
-                        val targetIndex = if (anchorMessages.isNotEmpty()) {
-                            chatLatestAssistantItemIndex(anchorMessages)
-                        } else {
-                            chatBottomItemIndex(anchorMessages.size)
-                        }
-                        listState.scrollToItem(targetIndex)
+                        val targetIndex = chatRestoreBottomTargetIndex(
+                            messages = anchorMessages,
+                            isLandscape = isLandscape,
+                            imeVisible = imeVisible
+                        )
+                        scrollProgrammatically(targetIndex)
                     } else {
                         val restoreIndex = savedListFirstVisibleIndex.coerceIn(0, maxRestorableIndex)
-                        listState.scrollToItem(restoreIndex)
+                        scrollProgrammatically(restoreIndex)
                     }
                     savedWasNearBottom = restoreWasNearBottom
+                    hasUserScrollIntentAwayFromBottom = !restoreWasNearBottom
                 }
             } else {
                 pendingConfigurationRestore = true
@@ -1151,8 +1584,7 @@ private fun ChatScreen(
                         chatBottomItemIndex(anchorMessages.size)
                     }
                     val restoreIndex = savedListFirstVisibleIndex.coerceIn(0, maxRestorableIndex)
-                    programmaticScrollVersion += 1
-                    listState.scrollToItem(restoreIndex)
+                    scrollProgrammatically(restoreIndex)
                 }
             }
         }
@@ -1160,57 +1592,150 @@ private fun ChatScreen(
         pendingScrollAnchor = false
         pendingAnchorSessionId = null
         listPositionReady = true
+        val anchoredLayout = listState.layoutInfo
+        val anchoredLastVisible = anchoredLayout.visibleItemsInfo.lastOrNull()
+        isAwayFromBottom = currentMessages.isNotEmpty() &&
+            anchoredLastVisible != null &&
+            !isNearChatBottom(
+                totalItemCount = anchoredLayout.totalItemsCount,
+                lastVisibleIndex = anchoredLastVisible.index,
+                lastVisibleItemOffset = anchoredLastVisible.offset,
+                lastVisibleItemSize = anchoredLastVisible.size,
+                viewportHeight = anchoredLayout.viewportSize.height
+            ) &&
+            (listState.firstVisibleItemIndex > 0 ||
+                anchoredLastVisible.index < anchoredLayout.totalItemsCount - 1)
+        hasUserScrollIntentAwayFromBottom = !savedWasNearBottom
         savedListFirstVisibleIndex = listState.firstVisibleItemIndex
         savedViewportWidth = listState.layoutInfo.viewportSize.width
         savedViewportHeight = listState.layoutInfo.viewportSize.height
         savedOrientation = currentOrientation
         savedWidthDp = currentWidthDp
         savedHeightDp = currentHeightDp
-        prevMessageCount = currentMessages.size
+        messageBaseline = ChatMessageBaseline(
+            messageCount = currentMessages.size,
+            latestUserMessage = latestUserMessageRevision(currentMessages)
+        )
     }
 
     LaunchedEffect(listState, currentOrientation, currentWidthDp, currentHeightDp) {
         var wasScrolling = false
         var wasDragged = false
+        var previousFirstVisibleIndex = listState.firstVisibleItemIndex
+        var previousFirstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset
+        var previousViewportSize = listState.layoutInfo.viewportSize
+        var previousContentRevision = latestContentRevision
+        var observedProgrammaticScrollVersion = programmaticScrollVersion
+        var observedUserInputScrollVersion = userInputScrollVersion
         snapshotFlow {
             val layout = listState.layoutInfo
-            val lastVisibleIndex = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val lastVisibleItem = layout.visibleItemsInfo.lastOrNull()
+            val lastVisibleIndex = lastVisibleItem?.index ?: -1
             val totalItemCount = layout.totalItemsCount
+            val firstVisibleIndex = listState.firstVisibleItemIndex
             ChatViewportSnapshot(
                 isScrolling = listState.isScrollInProgress,
                 isDragged = isListDragged,
-                firstVisibleIndex = listState.firstVisibleItemIndex,
-                isNearBottom = totalItemCount > 0 && lastVisibleIndex >= totalItemCount - 2,
-                viewportSize = layout.viewportSize
+                firstVisibleIndex = firstVisibleIndex,
+                firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
+                isNearBottom = isNearChatBottom(
+                    totalItemCount = totalItemCount,
+                    lastVisibleIndex = lastVisibleIndex,
+                    lastVisibleItemOffset = lastVisibleItem?.offset ?: 0,
+                    lastVisibleItemSize = lastVisibleItem?.size ?: 0,
+                    viewportHeight = layout.viewportSize.height
+                ),
+                hasScrollableOverflow = totalItemCount > 0 &&
+                    (firstVisibleIndex > 0 || lastVisibleIndex < totalItemCount - 1),
+                viewportSize = layout.viewportSize,
+                programmaticScrollVersion = programmaticScrollVersion,
+                isProgrammaticScrollActive = programmaticScrollDepth > 0,
+                userInputScrollVersion = userInputScrollVersion,
+                contentRevision = latestContentRevision
             )
         }
             .distinctUntilChanged()
             .collect { viewportSnapshot ->
-                if (viewportSnapshot.isDragged && !wasDragged) {
+                val positionChanged =
+                    viewportSnapshot.firstVisibleIndex != previousFirstVisibleIndex ||
+                        viewportSnapshot.firstVisibleItemScrollOffset != previousFirstVisibleItemScrollOffset
+                val programmaticVersionChanged =
+                    viewportSnapshot.programmaticScrollVersion != observedProgrammaticScrollVersion
+                observedProgrammaticScrollVersion = viewportSnapshot.programmaticScrollVersion
+                val hasUserInputSignal =
+                    viewportSnapshot.userInputScrollVersion != observedUserInputScrollVersion
+                observedUserInputScrollVersion = viewportSnapshot.userInputScrollVersion
+                val isProgrammaticScroll =
+                    viewportSnapshot.isProgrammaticScrollActive || programmaticVersionChanged
+                val layoutChanged =
+                    viewportSnapshot.contentRevision != previousContentRevision ||
+                        viewportSnapshot.viewportSize != previousViewportSize
+
+                if (
+                    shouldArmUserScrollIntent(
+                        isDragged = viewportSnapshot.isDragged,
+                        positionChanged = positionChanged,
+                        isProgrammaticScroll = isProgrammaticScroll,
+                        layoutChanged = layoutChanged,
+                        hasUserInputSignal = hasUserInputSignal
+                    )
+                ) {
                     userScrollActive = true
-                    userScrollProgrammaticVersion = programmaticScrollVersion
                 }
                 if (listPositionReady && !currentConfigurationDiffers && !pendingScrollAnchor) {
                     savedListFirstVisibleIndex = viewportSnapshot.firstVisibleIndex
                     savedViewportWidth = viewportSnapshot.viewportSize.width
                     savedViewportHeight = viewportSnapshot.viewportSize.height
                     // Update the follow-latest intent only after an actual user
-                    // scroll settles. A programmatic scroll between the drag and
-                    // its settle invalidates that pending update.
-                    val genuineUserSettlement = userScrollActive &&
-                        wasScrolling &&
+                    // scroll settles. Dragged, scrolling, and changed-offset
+                    // snapshots all count as movement. This covers wheel and
+                    // accessibility scrolling, which never set the dragged
+                    // flag. Settlement reads the settled position, so a
+                    // programmatic scroll mid-gesture cannot stale it.
+                    val userAtFollowAnchor = isUserAtFollowAnchor(
+                        isNearBottom = viewportSnapshot.isNearBottom,
+                        firstVisibleIndex = viewportSnapshot.firstVisibleIndex,
+                        firstVisibleItemScrollOffset = viewportSnapshot.firstVisibleItemScrollOffset,
+                        latestAssistantIndex = chatLatestAssistantItemIndex(currentMessages),
+                        isLandscape = currentIsLandscape,
+                        imeVisible = currentImeVisible
+                    )
+                    val genuineUserSettlement = shouldCommitUserScrollIntent(
+                        userScrollActive = userScrollActive,
+                        hasUserScrollMovement = wasDragged ||
+                            wasScrolling ||
+                            positionChanged ||
+                            hasUserInputSignal,
+                        isDragged = viewportSnapshot.isDragged,
+                        isScrollInProgress = viewportSnapshot.isScrolling
+                    )
+                    if (genuineUserSettlement) {
+                        savedWasNearBottom = userAtFollowAnchor
+                        hasUserScrollIntentAwayFromBottom = !userAtFollowAnchor &&
+                            viewportSnapshot.hasScrollableOverflow
+                        userScrollActive = false
+                    } else if (
                         !viewportSnapshot.isDragged &&
                         !viewportSnapshot.isScrolling &&
-                        programmaticScrollVersion == userScrollProgrammaticVersion
-                    if (genuineUserSettlement) {
-                        savedWasNearBottom = viewportSnapshot.isNearBottom
-                        userScrollActive = false
-                    } else if (!viewportSnapshot.isDragged && !viewportSnapshot.isScrolling) {
-                        // A drag at an edge may never enter scroll progress, or
-                        // a programmatic scroll superseded its settlement.
+                        !hasUserInputSignal &&
+                        !positionChanged
+                    ) {
+                        // An input attempt at an edge may not move the list.
+                        // Do not leave follow suspended forever in that case.
                         userScrollActive = false
                     }
+                    if (!viewportSnapshot.isDragged && !viewportSnapshot.isScrolling) {
+                        // This is geometric state for the jump button. User
+                        // intent is tracked separately above so a landscape IME
+                        // alignment cannot masquerade as a user scroll away.
+                        isAwayFromBottom = !viewportSnapshot.isNearBottom &&
+                            viewportSnapshot.hasScrollableOverflow
+                    }
                 }
+                previousFirstVisibleIndex = viewportSnapshot.firstVisibleIndex
+                previousFirstVisibleItemScrollOffset = viewportSnapshot.firstVisibleItemScrollOffset
+                previousViewportSize = viewportSnapshot.viewportSize
+                previousContentRevision = viewportSnapshot.contentRevision
                 wasScrolling = viewportSnapshot.isScrolling
                 wasDragged = viewportSnapshot.isDragged
             }
@@ -1218,6 +1743,7 @@ private fun ChatScreen(
 
     LaunchedEffect(
         messages.size,
+        currentLatestUserRevision,
         imeVisible,
         isLandscape,
         configurationRestoreVersion,
@@ -1234,16 +1760,21 @@ private fun ChatScreen(
         pendingAnchorSessionId,
         sessionAnchorRequired
     ) {
-        val currentMessageCount = currentMessages.size
-        if (currentMessageCount == 0) {
-            prevMessageCount = 0
+        val currentBaseline = ChatMessageBaseline(
+            messageCount = currentMessages.size,
+            latestUserMessage = latestUserMessageRevision(currentMessages)
+        )
+        if (currentBaseline == messageBaseline) {
             return@LaunchedEffect
         }
-        if (currentMessageCount == prevMessageCount) {
+        if (currentBaseline.messageCount == 0) {
+            messageBaseline = currentBaseline
             return@LaunchedEffect
         }
-        val forceFollowOwnMessage = currentMessageCount > prevMessageCount &&
-            currentMessages.lastOrNull()?.role == ChatRole.USER
+        val forceFollowOwnMessage = hasOwnSendSince(
+            previous = messageBaseline,
+            current = currentBaseline
+        )
         if (
             pendingScrollAnchor ||
             sessionAnchorRequired ||
@@ -1255,19 +1786,23 @@ private fun ChatScreen(
             (!forceFollowOwnMessage && userScrollActive) ||
             (!forceFollowOwnMessage && isListDragged)
         ) {
-            // Keep the count pending. The effect is keyed by every gate above,
-            // so it retries when an anchor or gesture settles.
+            // Keep the message revision pending. The effect is keyed by every
+            // gate above, so it retries when an anchor or gesture settles.
             return@LaunchedEffect
         }
-        val targetIndex = if (isLandscape && imeVisible) {
-            chatLatestAssistantItemIndex(currentMessages)
-        } else {
-            chatBottomItemIndex(currentMessages.size)
-        }
+        val targetIndex = chatFollowTargetIndex(
+            messages = currentMessages,
+            isLandscape = isLandscape,
+            imeVisible = imeVisible
+        )
         if (forceFollowOwnMessage) savedWasNearBottom = true
-        programmaticScrollVersion += 1
-        listState.animateScrollToItem(targetIndex)
-        prevMessageCount = currentMessageCount
+        isAwayFromBottom = false
+        hasUserScrollIntentAwayFromBottom = false
+        // Commit the baseline before starting the animation. A second content
+        // revision can cancel this animation, and a stale count must never
+        // turn that cancellation into a later false own-send follow.
+        messageBaseline = currentBaseline
+        animateProgrammatically(targetIndex)
     }
 
     LaunchedEffect(
@@ -1275,7 +1810,6 @@ private fun ChatScreen(
         messages.lastOrNull()?.id,
         messages.lastOrNull()?.content,
         messages.lastOrNull()?.isStreaming,
-        imeVisible,
         isLandscape,
         pendingScrollAnchor,
         pendingConfigurationRestore,
@@ -1338,19 +1872,23 @@ private fun ChatScreen(
         }
         if (userScrollActive || isListDragged) return@LaunchedEffect
         if (currentMessages.isNotEmpty() && savedWasNearBottom) {
-            val targetIndex = if (isLandscape && imeVisible) {
-                chatLatestAssistantItemIndex(currentMessages)
-            } else {
-                chatBottomItemIndex(currentMessages.size)
-            }
-            programmaticScrollVersion += 1
-            listState.scrollToItem(targetIndex)
+            // imeVisible is deliberately not a key of this effect: an inset
+            // flip alone must not scroll. The landscape IME effect below owns
+            // viewport resize alignment, and the next real content revision
+            // re-reads the current inset for its target.
+            val targetIndex = chatFollowTargetIndex(
+                messages = currentMessages,
+                isLandscape = isLandscape,
+                imeVisible = imeVisible
+            )
+            isAwayFromBottom = false
+            hasUserScrollIntentAwayFromBottom = false
+            scrollProgrammatically(targetIndex)
         }
     }
 
     LaunchedEffect(
         imeVisible,
-        composerFocused,
         listPositionReady,
         isLandscape,
         pendingScrollAnchor,
@@ -1362,7 +1900,7 @@ private fun ChatScreen(
         userScrollActive,
         isListDragged
     ) {
-        if (!listPositionReady || !isLandscape || !imeVisible || !composerFocused) {
+        if (!listPositionReady || !isLandscape || !imeVisible) {
             return@LaunchedEffect
         }
         if (
@@ -1377,8 +1915,47 @@ private fun ChatScreen(
         if (!savedWasNearBottom || currentMessages.isEmpty()) return@LaunchedEffect
         if (userScrollActive || isListDragged) return@LaunchedEffect
 
-        programmaticScrollVersion += 1
-        listState.scrollToItem(chatLatestAssistantItemIndex(currentMessages))
+        isAwayFromBottom = false
+        scrollProgrammatically(chatLatestAssistantItemIndex(currentMessages))
+    }
+
+    LaunchedEffect(
+        imeVisible,
+        listPositionReady,
+        pendingScrollAnchor,
+        pendingConfigurationRestore,
+        currentConfigurationDiffers,
+        sessionAnchorRequired,
+        restoredSessionId,
+        savedWasNearBottom,
+        userScrollActive,
+        isListDragged,
+        hasUserScrollIntentAwayFromBottom
+    ) {
+        if (imeVisible || !listPositionReady) return@LaunchedEffect
+        if (
+            pendingScrollAnchor ||
+            pendingConfigurationRestore ||
+            currentConfigurationDiffers ||
+            sessionAnchorRequired ||
+            restoredSessionId != session?.id.orEmpty()
+        ) {
+            return@LaunchedEffect
+        }
+        if (currentMessages.isEmpty()) return@LaunchedEffect
+        if (
+            !shouldReanchorOnImeHide(
+                savedWasNearBottom = savedWasNearBottom,
+                hasActiveUserScroll = userScrollActive || isListDragged,
+                hasUserScrollIntentAwayFromBottom = hasUserScrollIntentAwayFromBottom
+            )
+        ) {
+            return@LaunchedEffect
+        }
+
+        isAwayFromBottom = false
+        hasUserScrollIntentAwayFromBottom = false
+        scrollProgrammatically(chatBottomItemIndex(currentMessages.size))
     }
 
     Scaffold(
@@ -1497,11 +2074,16 @@ private fun ChatScreen(
             }
         } else {
             val seenMessageIds = rememberSaveable { mutableStateOf(setOf<String>()) }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .nestedScroll(userScrollConnection)
+            ) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(padding)
                     .background(MaterialTheme.colorScheme.background),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1553,11 +2135,22 @@ private fun ChatScreen(
                     // cache; freshly finished generations come from the map.
                     val cachedFootprint = remember(msg.id) { telemetryCache.get(msg.id) }
                     MessageRow(
-                        modifier = Modifier.animateItem(
-                            fadeInSpec = null,
-                            placementSpec = FridayMotion.SnappyPlacement,
-                            fadeOutSpec = tween(FridayMotion.Quick)
-                        ),
+                        // Placement animation during a restoration jump (or a
+                        // picker open/close transition) makes bubbles animate
+                        // between the old and restored positions and overlap
+                        // as ghosts. Keep normal entrance placement elsewhere.
+                        modifier = if (
+                            pendingScrollAnchor || pendingConfigurationRestore ||
+                                modelPickerTransitioning || modelPickerOpen
+                        ) {
+                            Modifier
+                        } else {
+                            Modifier.animateItem(
+                                fadeInSpec = null,
+                                placementSpec = FridayMotion.SnappyPlacement,
+                                fadeOutSpec = tween(FridayMotion.Quick)
+                            )
+                        },
                         message = msg,
                         enterAnimation = isNewMessage,
                         showTyping = state.isGenerating && msg.isStreaming && msg.content.isBlank(),
@@ -1582,6 +2175,67 @@ private fun ChatScreen(
                         )
                     )
                 }
+            }
+            AnimatedVisibility(
+                visible = shouldShowScrollToLatestButton(
+                    hasMessages = messages.isNotEmpty(),
+                    listPositionReady = listPositionReady,
+                    isRestorePending = pendingScrollAnchor || pendingConfigurationRestore,
+                    isAwayFromBottom = isAwayFromBottom || isViewportAwayFromBottom,
+                    hasScrollableOverflow = listState.canScrollForward || listState.canScrollBackward,
+                    isModelPickerOpen = modelPickerOpen
+                ),
+                enter = if (reducedMotion) {
+                    fadeIn()
+                } else {
+                    fadeIn(tween(FridayMotion.Quick, easing = FridayMotion.Emphasized)) +
+                        slideInVertically(tween(FridayMotion.Short, easing = FridayMotion.Emphasized)) { it / 2 }
+                },
+                exit = if (reducedMotion) {
+                    fadeOut()
+                } else {
+                    fadeOut(tween(FridayMotion.Quick)) +
+                        slideOutVertically(tween(FridayMotion.Quick)) { it / 2 }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 12.dp)
+            ) {
+                IconButton(
+                    onClick = {
+                        savedWasNearBottom = true
+                        isAwayFromBottom = false
+                        hasUserScrollIntentAwayFromBottom = false
+                        userScrollActive = false
+                        scrollToLatestScope.launch {
+                            val targetIndex = chatScrollToLatestTargetIndex(currentMessages)
+                            val scrollOffset = chatBottomScrollOffset(
+                                listState.layoutInfo.viewportSize.height
+                            )
+                            if (reducedMotion) {
+                                scrollProgrammatically(targetIndex, scrollOffset)
+                            } else {
+                                animateProgrammatically(targetIndex, scrollOffset)
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            ObsidianSurfaceElevated.copy(alpha = 0.94f),
+                            RoundedCornerShape(14.dp)
+                        )
+                        .border(1.dp, SpecularHighlightSubtle, RoundedCornerShape(14.dp))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ExpandMore,
+                        contentDescription = "Scroll to latest",
+                        tint = TextPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
             }
         }
     }
@@ -2261,8 +2915,11 @@ private fun ComposerContextBar(
                 .clip(RoundedCornerShape(999.dp))
                 .background(ObsidianSurfaceElevated)
                 .border(1.dp, SpecularHighlightSubtle, RoundedCornerShape(999.dp))
-                .clickable { onOpenPicker() }
+                // FocusRequester must precede the explicit focus target,
+                // otherwise requestFocus() can be ignored.
                 .focusRequester(focusRequester)
+                .focusable()
+                .clickable { onOpenPicker() }
                 .padding(horizontal = 8.dp, vertical = 8.dp)
                 .semantics(mergeDescendants = true) {
                     contentDescription = "Model $rawModel, provider $providerName"
