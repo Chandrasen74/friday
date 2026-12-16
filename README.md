@@ -35,15 +35,15 @@ F.R.I.D.A.Y is an on-device-first personal assistant for Android inspired by Ton
 
 ## Screenshots
 
-F.R.I.D.A.Y v0.10.1 on an Android 14 (API 34) emulator. The system status and navigation bars are cropped out, and the images are shown at 270 px wide. Sample conversations and replies use synthetic test content.
+F.R.I.D.A.Y v0.11.1 on an Android 14 (API 34) emulator. The system status and navigation bars are cropped out, and the images are shown at 270 px wide. Sample conversations and replies use synthetic test content.
 
 | Chat | Navigation drawer | Conversation search |
 | --- | --- | --- |
-| <img src="screenshots/chat-v0.10.1.png" width="270" alt="F.R.I.D.A.Y chat with a synthetic assistant reply" /> | <img src="screenshots/drawer-v0.10.1.png" width="270" alt="F.R.I.D.A.Y navigation drawer with incognito, search, templates, and settings" /> | <img src="screenshots/conversation-search-v0.10.1.png" width="270" alt="F.R.I.D.A.Y conversation search results" /> |
+| <img src="screenshots/chat-v0.11.1.png" width="270" alt="F.R.I.D.A.Y chat with a synthetic assistant reply" /> | <img src="screenshots/drawer-v0.11.1.png" width="270" alt="F.R.I.D.A.Y navigation drawer with incognito, search, templates, and settings" /> | <img src="screenshots/conversation-search-v0.11.1.png" width="270" alt="F.R.I.D.A.Y conversation search results" /> |
 
 | Chat templates | Settings | Storage and diagnostics |
 | --- | --- | --- |
-| <img src="screenshots/chat-templates-v0.10.1.png" width="270" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.10.1.png" width="270" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-storage-v0.10.1.png" width="270" alt="F.R.I.D.A.Y voice, memory, storage, and diagnostics settings" /> |
+| <img src="screenshots/chat-templates-v0.11.1.png" width="270" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.11.1.png" width="270" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-storage-v0.11.1.png" width="270" alt="F.R.I.D.A.Y voice, memory, storage, and diagnostics settings" /> |
 
 ## Features
 
