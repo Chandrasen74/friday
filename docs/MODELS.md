@@ -10,7 +10,7 @@ F.R.I.D.A.Y bundles LiteRT-LM model files in the APK for offline local inference
 | `granite-4.0-h-350m_int8.litertlm` | 436060160 | `16fa5cce692b4b6b3809016826df9c7d336ab9943913ee32444a9a9974ea072d` | Hugging Face `litert-community/granite-4.0-h-350m` |
 | `granite-4.0-h-350m_fp16.litertlm` | 723271680 | `2794499e576fd9131c701e62dcb224ddd93c73aac8172161a4d1a90869687b4b` | Hugging Face `litert-community/granite-4.0-h-350m` |
 
-Hashes above are for the files bundled in v0.10.1. If you download replacements from upstream, verify against the upstream repository files and update this table if the bundled files change.
+Hashes above are for the files bundled in v0.11.1. If you download replacements from upstream, verify against the upstream repository files and update this table if the bundled files change.
 
 License terms for the weights are those on the upstream model cards. See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 

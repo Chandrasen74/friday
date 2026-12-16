@@ -13,7 +13,7 @@ F.R.I.D.A.Y is built with Jetpack Compose and Material 3 and relies on Android s
 
 Run through this list on an emulator or device when a change touches navigation, chat, dialogs, or settings:
 
-1. **TalkBack walkthrough:** enable TalkBack and traverse, in order: chat header, message list (including copy/speak actions on a reply), composer and voice input, navigation drawer (sessions, search field, templates, settings), templates dialog (list, Use, Close, New template), and Settings rows.
+1. **TalkBack walkthrough:** enable TalkBack and traverse, in order: chat header, message list (including copy/speak actions on a reply), composer and voice input, model/provider picker chip, thinking chip, bottom-sheet model picker, navigation drawer (sessions, search field, templates, settings), templates dialog (list, Use, Close, New template), and Settings rows.
 2. **Font scaling:** set system font size to the largest setting and check chat, drawer, templates dialog, and Settings for clipped or overlapping text, especially long model paths and the diagnostics block.
 3. **Portrait, landscape, and IME:** rotate the device and open/close the keyboard in chat, conversation search, and template/search fields. The composer and dialog buttons must stay reachable (`adjustResize` is set on the main activity). Check that hiding the keyboard returns the layout to its non-IME position.
 4. **Contrast:** check secondary text (hints, timestamps, match snippets, disabled controls) over card and background surfaces in the dark scheme. Flag any text that is hard to read at arm's length.

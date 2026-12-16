@@ -2,9 +2,11 @@
 
 Ideas compared against the feature set described in `easy-developer1/jarvis-phone` (that repo is README-only; no source). FRIDAY already covers local LiteRT-LM inference with bundled models, remote OpenAI-compatible API, speech input, TTS replies, sessions/export/import, markdown streaming, live metrics, model manager, diagnostics, and persona/memory.
 
-## 1. First-launch bundled model copy progress (in progress)
+**Added in v0.11.0:** The chatbox includes a provider/model picker with pre-made provider presets and thinking mode.
 
-**Problem:** v0.9.0 bundles ~1.4 GB of models in the APK. On first launch the app copies ~1.1 GB (Qwen3 + Granite int8/fp16) from assets to device storage before models are available. This can take several minutes and previously looked frozen/unresponsive.
+## 1. First-launch bundled model copy progress (implemented)
+
+**Problem:** v0.11.1 bundles ~1.4 GB of models in the APK. On first launch the app copies ~1.1 GB (Qwen3 + Granite int8/fp16) from assets to device storage before models are available. This can take several minutes and previously looked frozen/unresponsive.
 
 **Fix implemented:**
 - `LiteRtLmService.ensureBundledModels` now reports copy progress (file index/name, bytes copied/total, ~4 MB update interval) via callback.
@@ -51,10 +53,10 @@ Ideas compared against the feature set described in `easy-developer1/jarvis-phon
 - Simple deterministic parsing first ("remind me at 6 pm to..."); optional model-assisted parsing for natural language.
 - UI to list/edit/delete reminders.
 
-## 8. CI build workflow
+## 8. CI build workflow (implemented)
 
-- GitHub Actions workflow to build APK on push/tag.
-- Note: bundled-model APK is very large (~1.5 GB debug), so CI build time and artifact storage/transfer need special handling (caching, or a variant without bundled large models for CI).
+- `.github/workflows/ci.yml` runs unit tests, release lint, and a debug assemble; `.github/workflows/build-apk.yml` builds and uploads a debug APK artifact on pushes to `main` and manual dispatch.
+- Both workflows run on `instabox-medium`. CI artifacts are unsigned debug builds without bundled models.
 
 ## Out of scope for now
 
