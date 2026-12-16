@@ -7,19 +7,19 @@
 <p align="center">Local-first Android assistant app built with Kotlin and Jetpack Compose.</p>
 
 <p align="center">
-  <a href="https://github.com/Chandrasen74/friday/releases/tag/v0.11.0"><img src="https://img.shields.io/github/v/release/Chandrasen74/friday?label=release" alt="Release" /></a>
+  <a href="https://github.com/Chandrasen74/friday/releases/tag/v0.11.1"><img src="https://img.shields.io/github/v/release/Chandrasen74/friday?label=release" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/platform-Android%208.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white" alt="Android 8.0+" />
 </p>
 
 **Repository:** https://github.com/Chandrasen74/friday  
-**Current source version:** v0.11.0 (versionCode 41, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
-**Latest published release:** v0.11.0 (APK download below)
+**Current source version:** v0.11.1 (versionCode 42, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
+**Latest published release:** v0.11.1 (APK download below)
 
 ## Download
 
 <p align="left">
-  <a href="https://github.com/Chandrasen74/friday/releases/download/v0.11.0/friday-v0.11.0-release.apk"><img src="https://img.shields.io/badge/download-v0.11.0%20APK%20(~1.5%20GB)-3DDC84?logo=android&logoColor=white" alt="Download v0.11.0 APK" /></a>
+  <a href="https://github.com/Chandrasen74/friday/releases/download/v0.11.1/friday-v0.11.1-release.apk"><img src="https://img.shields.io/badge/download-v0.11.1%20APK%20(~1.5%20GB)-3DDC84?logo=android&logoColor=white" alt="Download v0.11.1 APK" /></a>
   <a href="https://github.com/Chandrasen74/friday/releases"><img src="https://img.shields.io/badge/all%20releases-GitHub-181717?logo=github&logoColor=white" alt="All releases" /></a>
 </p>
 
@@ -91,7 +91,7 @@ From `app/build.gradle.kts`:
 ## Requirements and first launch
 
 - **Device:** Android 8.0+ (API 26+). Local inference is CPU-bound; performance depends on your hardware.
-- **Storage:** the v0.11.0 APK is ~1.5 GB. On first launch the app copies ~1.1 GB of bundled models into device storage, so allow roughly 2.6 GB of free space (install plus copied models) before opening.
+- **Storage:** the v0.11.1 APK is ~1.5 GB. On first launch the app copies ~1.1 GB of bundled models into device storage, so allow roughly 2.6 GB of free space (install plus copied models) before opening.
 - **First launch:** the initial open can take several minutes and may appear unresponsive while bundled models are copied. This only happens once; subsequent launches are normal.
 - **Microphone (optional):** voice input uses on-device speech recognition and requests microphone access when used.
 - **Speech output (optional):** spoken replies use the device text-to-speech engine; availability and voice quality depend on installed TTS services.
