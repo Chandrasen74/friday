@@ -13,6 +13,7 @@
 </p>
 
 **Repository:** https://github.com/Chandrasen74/friday  
+**Discussions:** [github.com/Chandrasen74/friday/discussions](https://github.com/Chandrasen74/friday/discussions) for questions, ideas, show and tell, and general chat.  
 **Current source version:** v0.11.1 (versionCode 42, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
 **Latest published release:** v0.11.1 (APK download below)
 
