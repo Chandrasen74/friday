@@ -1,0 +1,138 @@
+name: Emulator Smoke (Experiment)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  emulator-smoke:
+    runs-on: instabox-medium
+    timeout-minutes: 45
+    env:
+      ARTIFACTS_DIR: smoke-artifacts
+      APP_PACKAGE: com.friday.assistant
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install             "platform-tools"             "platforms;android-35"             "build-tools;35.0.0"             "emulator"             "system-images;android-35;google_apis;x86_64"
+
+      - name: Check KVM / acceleration (capture evidence)
+        run: |
+          mkdir -p "$ARTIFACTS_DIR"
+          {
+            echo "=== ls -l /dev/kvm ==="
+            ls -l /dev/kvm || true
+            echo "=== cpu virt flags ==="
+            grep -E 'vmx|svm' /proc/cpuinfo | head -n 5 || true
+            echo "=== emulator -accel-check ==="
+            "$ANDROID_HOME"/emulator/emulator -accel-check || true
+            echo "=== runner resources ==="
+            nproc || true
+            free -h || true
+          } | tee "$ARTIFACTS_DIR/kvm-accel-check.txt"
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::No /dev/kvm on this runner. Hardware acceleration unavailable; emulator boot would be software-only. Evidence uploaded in kvm-accel-check.txt."
+            exit 1
+          fi
+
+      - name: Build debug APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug
+
+      - name: Create AVD
+        run: |
+          echo "no" | "$ANDROID_HOME"/cmdline-tools/latest/bin/avdmanager create avd             -n smoke             -k "system-images;android-35;google_apis;x86_64"             --force
+
+      - name: Boot emulator headless and wait for boot_completed
+        run: |
+          mkdir -p "$ARTIFACTS_DIR"
+          "$ANDROID_HOME"/emulator/emulator             -avd smoke             -no-window             -gpu swiftshader_indirect             -no-audio             -no-boot-anim             -camera-back none             -no-snapshot             -wipe-data             > "$ARTIFACTS_DIR/emulator.log" 2>&1 &
+          echo $! > "$ARTIFACTS_DIR/emulator.pid"
+
+          adb wait-for-device
+
+          BOOTED=0
+          for i in $(seq 1 60); do
+            STATE="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$STATE" = "1" ]; then
+              BOOTED=1
+              echo "boot_completed=1 after $((i * 10))s"
+              break
+            fi
+            sleep 10
+          done
+
+          if [ "$BOOTED" -ne 1 ]; then
+            echo "::error::Emulator did not reach boot_completed within 10 minutes."
+            echo "--- last 80 lines of emulator log ---"
+            tail -n 80 "$ARTIFACTS_DIR/emulator.log" || true
+            exit 1
+          fi
+
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+
+      - name: Install and launch APK, capture evidence
+        run: |
+          adb wait-for-device
+          adb devices
+          adb install -r app/build/outputs/apk/debug/*.apk
+
+          LAUNCH_COMPONENT="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$APP_PACKAGE" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+          if [ -n "$LAUNCH_COMPONENT" ] && [ "$LAUNCH_COMPONENT" != "No activity found" ]; then
+            echo "Launching component: $LAUNCH_COMPONENT"
+            adb shell am start -n "$LAUNCH_COMPONENT" || true
+          else
+            echo "Falling back to monkey launch for $APP_PACKAGE"
+            adb shell monkey -p "$APP_PACKAGE" -c android.intent.category.LAUNCHER 1 || true
+          fi
+
+          sleep 10
+
+          adb logcat -d > "$ARTIFACTS_DIR/logcat.txt" 2>&1 || true
+          adb exec-out screencap -p > "$ARTIFACTS_DIR/screenshot.png" || true
+
+          PID="$(adb shell pidof "$APP_PACKAGE" | tr -d '\r' || true)"
+          if [ -z "$PID" ]; then
+            echo "::error::$APP_PACKAGE is not running after launch. See logcat.txt artifact."
+            tail -n 100 "$ARTIFACTS_DIR/logcat.txt" || true
+            exit 1
+          fi
+          echo "$APP_PACKAGE running with pid $PID"
+
+      - name: Upload smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: friday-emulator-smoke
+          if-no-files-found: warn
+          path: |
+            smoke-artifacts/emulator.log
+            smoke-artifacts/logcat.txt
+            smoke-artifacts/screenshot.png
+            smoke-artifacts/kvm-accel-check.txt
+
+      - name: Stop emulator
+        if: always()
+        run: |
+          adb emu kill || true
