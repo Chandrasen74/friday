@@ -91,12 +91,19 @@ jobs:
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
+          adb shell input keyevent 82 || true
 
       - name: Install and launch APK, capture evidence
         run: |
           adb wait-for-device
+          APK_PATH=$(ls app/build/outputs/apk/debug/*.apk 2>/dev/null | head -n 1 || true)
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::Debug APK not found at app/build/outputs/apk/debug/*.apk"
+            exit 1
+          fi
+          echo "Installing $APK_PATH"
           adb devices
-          adb install -r app/build/outputs/apk/debug/*.apk
+          adb install -r "$APK_PATH"
 
           LAUNCH_COMPONENT="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$APP_PACKAGE" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
           if [ -n "$LAUNCH_COMPONENT" ] && [ "$LAUNCH_COMPONENT" != "No activity found" ]; then
