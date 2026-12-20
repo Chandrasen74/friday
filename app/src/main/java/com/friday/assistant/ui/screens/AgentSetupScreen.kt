@@ -70,6 +70,7 @@ internal fun AgentSetupScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val agentStore = remember { AgentSettingsStore(context) }
     var agentEnabled by remember { mutableStateOf(agentStore.isEnabled()) }
+    var confirmSensitive by remember { mutableStateOf(agentStore.confirmSensitiveActions()) }
     var serviceConnected by remember { mutableStateOf(false) }
 
     // Initial load of service connection state.
@@ -175,6 +176,38 @@ internal fun AgentSetupScreen(onBack: () -> Unit) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
+                    Spacer(Modifier.height(16.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Confirm sensitive actions",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                "Ask before the agent pays, submits, deletes, or types into sensitive fields",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextTertiary
+                            )
+                        }
+                        Switch(
+                            checked = confirmSensitive,
+                            onCheckedChange = { checked ->
+                                confirmSensitive = checked
+                                agentStore.setConfirmSensitiveActions(checked)
+                            },
+                            colors = androidx.compose.material3.SwitchDefaults.colors(
+                                checkedThumbColor = StarkCyanPrimary,
+                                checkedTrackColor = StarkCyanPrimary.copy(alpha = 0.32f),
+                                uncheckedThumbColor = TextTertiary,
+                                uncheckedTrackColor = TextTertiary.copy(alpha = 0.16f)
+                            )
+                        )
+                    }
                 }
             }
 

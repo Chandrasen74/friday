@@ -11,7 +11,10 @@ package com.friday.assistant.agent
  * screen snapshot. When set it is a direct reference: the executor resolves
  * it against the current tree instead of scanning by criteria, and
  * [UiSelectorMatcher.matches] over live [android.view.accessibility.AccessibilityNodeInfo]
- * nodes ignores it (live nodes carry no stable screen-node id).
+ * nodes ignores it (live nodes carry no stable screen-node id). If the id is
+ * stale and the selector also carries descriptive criteria, the executor
+ * falls back to scanning by those criteria; a nodeId-only selector has no
+ * fallback (see [resolveSelector]).
  */
 data class UiSelector(
     val text: String? = null,

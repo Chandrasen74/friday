@@ -4,7 +4,13 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.friday.assistant.agent.AgentAction
 import com.friday.assistant.agent.AgentBridge
+import com.friday.assistant.agent.AgentConfirmationFlow
+import com.friday.assistant.agent.AgentConfirmationGate
+import com.friday.assistant.agent.AgentConfirmationOutcome
+import com.friday.assistant.agent.AgentConfirmationRegistry
+import com.friday.assistant.agent.AgentConfirmationRequest
 import com.friday.assistant.agent.AgentController
 import com.friday.assistant.agent.AgentSettingsStore
 import com.friday.assistant.agent.AgentUiState
@@ -85,6 +91,12 @@ private const val LOCAL_MODEL_UNLOADING_SEND_MESSAGE =
 private const val LOCAL_MODEL_UNLOAD_FAILED_MESSAGE =
     "Could not unload the local model. Stop any active generation and try again."
 
+// A stuck confirmation dialog must never hang an agent run forever: after
+// this long the pending request times out (the step fails with its own
+// "Confirmation timed out" message) and the run stops. Injected into
+// AgentConfirmationFlow, which owns the timeout/cancel/supersede lifecycle.
+private const val AGENT_CONFIRMATION_TIMEOUT_MS = 120_000L
+
 data class DiagnosticsInfo(
     val device: String = "",
     val androidVersion: String = "",
@@ -117,6 +129,7 @@ data class ChatUiState(
     val agentModeEnabled: Boolean = false,
     val agentSetupOpen: Boolean = false,
     val agentTaskState: AgentUiState? = null,
+    val agentConfirmation: AgentConfirmationRequest? = null,
     val inferenceMode: InferenceMode = InferenceMode.LOCAL,
     val apiConfig: ApiEndpointConfig = ApiEndpointConfig(),
     val metrics: GenerationMetrics = GenerationMetrics(),
@@ -192,6 +205,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingBrowserGoal: String? = null
     private var activeAgentController: AgentController? = null
     private var activeWebViewBrowserExecutor: WebViewBrowserExecutor? = null
+    // Identity-guarded single slot for the pending sensitive-action
+    // confirmation. Each request has a unique id; only the request owning
+    // the slot can be resolved, so stale taps and double resolves are no-ops.
+    // Denied on cancel paths.
+    private val agentConfirmationRegistry = AgentConfirmationRegistry()
+    // Timeout/cancel/supersede lifecycle on top of the registry: publishes
+    // the dialog request, awaits the answer under AGENT_CONFIRMATION_TIMEOUT_MS
+    // and clears the slot on every exit path. Unit-tested with virtual time
+    // (see AgentConfirmationFlowTest).
+    private val agentConfirmationFlow = AgentConfirmationFlow(
+        registry = agentConfirmationRegistry,
+        timeoutMs = AGENT_CONFIRMATION_TIMEOUT_MS
+    )
     private val generationId = AtomicLong(0L)
     @Volatile private var activeGenerationId: Long = 0L
     private val generationErrorLock = Any()
@@ -1738,6 +1764,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun cancelActiveGeneration(markStopped: Boolean) {
         pendingAgentGoal = null
         pendingBrowserGoal = null
+        // A cancelled run must never keep waiting on its confirmation dialog.
+        denyPendingAgentConfirmation()
         val prevId = activeGenerationId
         if (prevId != 0L) {
             activeGenerationId = 0L
@@ -1782,6 +1810,52 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         cancelActiveGeneration(markStopped = true)
     }
+
+    /**
+     * Resolves the pending sensitive-action confirmation from the UI. [id]
+     * must name the currently pending request (see [AgentConfirmationRequest.id]);
+     * a stale id, a double resolve, or an answer to a superseded request is a
+     * safe no-op. [allow] true lets the gated step run; false (including a
+     * dialog dismissal) denies it, the step fails and the agent run stops.
+     */
+    fun resolveAgentConfirmation(id: String, allow: Boolean) {
+        val resolved = agentConfirmationRegistry.resolve(id, allow)
+        if (!resolved) return
+        _uiState.update { state ->
+            if (state.agentConfirmation?.id == id) state.copy(agentConfirmation = null) else state
+        }
+    }
+
+    /**
+     * Denies whatever confirmation is pending, if any, without needing its
+     * id. Used by cancel/stop paths so a stopped run never leaves a dialog
+     * behind or hangs on a stale request.
+     */
+    private fun denyPendingAgentConfirmation() {
+        val deniedId = agentConfirmationRegistry.denyPending() ?: return
+        _uiState.update { state ->
+            if (state.agentConfirmation?.id == deniedId) state.copy(agentConfirmation = null) else state
+        }
+    }
+
+    /**
+     * Suspends the agent run until the user answers the confirmation dialog
+     * for [action], or [AGENT_CONFIRMATION_TIMEOUT_MS] elapses. The whole
+     * lifecycle (publish, timeout, supersede, cleanup) is owned by
+     * [AgentConfirmationFlow]; a timeout surfaces as
+     * [AgentConfirmationOutcome.TIMED_OUT] so the step can say
+     * "Confirmation timed out" instead of blaming the user.
+     */
+    private suspend fun requestAgentConfirmation(action: AgentAction): AgentConfirmationOutcome =
+        agentConfirmationFlow.request(
+            action = action,
+            onRequest = { request ->
+                _uiState.update { it.copy(agentConfirmation = request) }
+            },
+            onCleared = {
+                _uiState.update { it.copy(agentConfirmation = null) }
+            }
+        )
 
     fun regenerateLastResponse() {
         pendingAgentGoal = null
@@ -2296,6 +2370,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             latest
                         }
                     }
+                    // The composer is cleared in the same state update that starts the run, but
+                    // Compose recomposes asynchronously. Capture a moment later so the
+                    // planner never mistakes the in-progress "/agent ..." draft for a
+                    // target on screen (it previously clicked the draft text and sent
+                    // an empty payload).
+                    delay(700)
                     val screenSummary = try {
                         // v1 limitation: while composing in Friday, the captured foreground
                         // window is Friday itself, not the target app the user intends to
@@ -2304,9 +2384,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     } catch (e: Exception) {
                         null
                     }
+                    // Sensitive actions (pay, submit, delete, type into card
+                    // fields, ...) are gated behind a user Allow/Deny dialog
+                    // while the confirmation setting is on. Non-sensitive
+                    // actions and users who disable confirmation are
+                    // unaffected: the gate delegates straight to the bridge.
+                    // Scope note: this gate covers AgentAction steps only; the
+                    // /browser BrowserAction path runs outside it and is not
+                    // gated (documented limitation, see AgentConfirmationGate).
+                    val confirmationGate = AgentConfirmationGate(
+                        confirmEnabled = { agentSettingsStore.confirmSensitiveActions() },
+                        requestConfirmation = { action -> requestAgentConfirmation(action) }
+                    )
                     controller = AgentController(
                         planner = planner,
-                        executor = AgentBridge::execute,
+                        executor = { action ->
+                            confirmationGate.execute(action) { agentAction ->
+                                AgentBridge.execute(agentAction)
+                            }
+                        },
                         maxSteps = agentSettingsStore.maxSteps()
                     )
                     activeAgentController = controller
@@ -2354,6 +2450,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 } finally {
                     if (activeAgentController === controller) {
                         activeAgentController = null
+                    }
+                    // Safety net, not the normal completion path: the normal
+                    // allow/deny/timeout/cancel cleanup inside
+                    // AgentConfirmationFlow.request already clears the dialog
+                    // on every regular exit. This only matters if a future
+                    // change ever leaves a request pending outside that
+                    // cleanup, so no run can end with a dialog behind. Guarded
+                    // by the generation id so a superseded run cannot clear a
+                    // newer run's pending request.
+                    if (isActiveGeneration(myId)) {
+                        denyPendingAgentConfirmation()
                     }
                 }
                 // Agent branch handled; skip normal generation

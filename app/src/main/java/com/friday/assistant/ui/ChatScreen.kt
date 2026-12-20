@@ -523,6 +523,27 @@ fun FridayApp(viewModel: ChatViewModel) {
             }
         }
     }
+
+    // Sensitive agent action awaiting approval. Hoisted to the app root so
+    // the dialog shows over every destination (Chat, Settings, Preparing):
+    // a pending confirmation must never be invisible while the user
+    // navigates away. Dismissing the dialog denies the action, matching the
+    // conservative default; the agent run stops on the failed step either
+    // way the user answers. Resolution carries the request id, so a tap on
+    // a stale dialog can never answer a newer request.
+    state.agentConfirmation?.let { confirmation ->
+        AlertDialog(
+            onDismissRequest = { viewModel.resolveAgentConfirmation(confirmation.id, false) },
+            title = { Text("Confirm sensitive action") },
+            text = { Text(confirmation.description) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.resolveAgentConfirmation(confirmation.id, true) }) { Text("Allow") }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.resolveAgentConfirmation(confirmation.id, false) }) { Text("Deny") }
+            }
+        )
+    }
 }
 
 /**

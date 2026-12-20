@@ -252,6 +252,29 @@ class AgentControllerTest {
     }
 
     @Test
+    fun `type text step label masks the payload and keeps the target`() = runTest {
+        val type = AgentAction.TypeText(UiSelector(text = "Card number"), text = "4242424242424242")
+        val done = AgentAction.Done(message = "done")
+        val ctrl = AgentController(
+            planner = FakePlanner(
+                Result.success(AgentPlan(goal = "pay", actions = listOf(type, done)))
+            ),
+            executor = { AgentActionResult(ok = true, message = "ok") }
+        )
+
+        val job = ctrl.run("pay", scope = this)
+        job.join()
+
+        val label = ctrl.uiState.value.steps[0].label
+        // The raw secret must never appear in a user-visible step label.
+        assertFalse(label.contains("4242424242424242"))
+        assertFalse(label.contains("4242"))
+        // The target label is kept and the mask stands in for the payload.
+        assertTrue(label.contains("Card number"))
+        assertTrue(label.contains(SensitiveActionPolicy.TYPED_TEXT_MASK))
+    }
+
+    @Test
     fun `ask user followed by more steps cancels trailing steps`() = runTest {
         val click1 = AgentAction.Click(UiSelector(text = "Step1"))
         val ask = AgentAction.AskUser(message = "which one?")

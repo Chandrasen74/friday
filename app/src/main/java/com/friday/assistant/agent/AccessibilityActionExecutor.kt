@@ -246,30 +246,36 @@ class AccessibilityActionExecutor(
      * is resolved from the tree snapshot by [findByTreeIndex]; if the selector
      * also carries descriptive criteria the resolved live node is re-verified
      * against them (the id came from an earlier [NodeTreeReader] capture and the
-     * screen may have changed). Otherwise this is a breadth-first search for the
-     * [UiSelector.index]-th node matching [selector]. Returns null when the root
-     * is null, no such node exists, or a nodeId no longer matches its criteria.
-     * Scanning is capped at [MAX_SCAN_NODES] to bound work on large trees.
+     * screen may have changed). If the id is stale or the resolved node fails
+     * that verification, a selector with descriptive criteria falls back to the
+     * breadth-first criteria scan (see [resolveSelector]) instead of failing, so
+     * a live node satisfying the criteria can still be found after the tree
+     * changed. A nodeId-only selector has no fallback: a stale id resolves to
+     * null. Returns null when the root is null or no node matches. Scanning is
+     * capped at [MAX_SCAN_NODES] to bound work on large trees.
      */
     private fun findNode(root: AccessibilityNodeInfo?, selector: UiSelector): AccessibilityNodeInfo? {
         if (root == null) return null
-        selector.nodeId?.let { nodeId ->
-            val resolved = findByTreeIndex(root, nodeId) ?: return null
-            // A node id is a reference into a *previous* snapshot; the screen
-            // may have changed underneath it, so the id can now resolve to a
-            // different node. When the selector also carries descriptive
-            // criteria, verify the resolved live node still satisfies them
-            // before acting. UiSelectorMatcher ignores nodeId, so it checks the
-            // other fields only. A mismatch (or a stale node) means we would
-            // act on the wrong element, so return null. When only nodeId is set
-            // there is nothing else to verify.
-            if (hasDescriptiveCriteria(selector) &&
-                !UiSelectorMatcher.matches(resolved, selector)
-            ) {
-                return null
-            }
-            return resolved
-        }
+        return resolveSelector(
+            selector = selector,
+            hasDescriptiveCriteria = hasDescriptiveCriteria(selector),
+            resolveById = { nodeId -> findByTreeIndex(root, nodeId) },
+            matches = { node, sel -> UiSelectorMatcher.matches(node, sel) },
+            findDescriptive = { findByDescriptiveCriteria(root, selector) }
+        )
+    }
+
+    /**
+     * Breadth-first scan for the [UiSelector.index]-th node satisfying
+     * [selector]'s descriptive criteria. [UiSelectorMatcher] ignores
+     * [UiSelector.nodeId] on live nodes, so this is a pure criteria scan and
+     * verifies every non-null criterion of [selector]. Scanning is capped at
+     * [MAX_SCAN_NODES].
+     */
+    private fun findByDescriptiveCriteria(
+        root: AccessibilityNodeInfo,
+        selector: UiSelector
+    ): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.addLast(root)
         var scanned = 0

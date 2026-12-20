@@ -219,7 +219,9 @@ class AgentController(
     private fun actionLabel(action: AgentAction): String = when (action) {
         is AgentAction.Click -> "Click${targetSuffix(action.selector)}"
         is AgentAction.LongClick -> "Long press${targetSuffix(action.selector)}"
-        is AgentAction.TypeText -> "Type \"${action.text}\""
+        // The typed payload is masked: it can be a card number, password or
+        // OTP. The target label is kept via targetSuffix.
+        is AgentAction.TypeText -> "Type \"${SensitiveActionPolicy.maskedTypedText()}\"${targetSuffix(action.selector)}"
         is AgentAction.Scroll -> "Scroll ${action.direction.name.lowercase()}"
         is AgentAction.Swipe -> "Swipe"
         is AgentAction.Wait -> "Wait ${action.ms} ms"
