@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">F.R.I.D.A.Y</string>
+    <string name="accessibility_service_description">Allows F.R.I.D.A.Y. to read screen content and perform actions on your behalf when you request an agent task. The service stays enabled until you turn it off in Settings, but F.R.I.D.A.Y. only performs actions during tasks you start.</string>
 </resources>

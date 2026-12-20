@@ -4,7 +4,20 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.friday.assistant.agent.AgentBridge
+import com.friday.assistant.agent.AgentController
+import com.friday.assistant.agent.AgentSettingsStore
+import com.friday.assistant.agent.AgentUiState
+import com.friday.assistant.agent.AgentRunStatus
+import com.friday.assistant.agent.FridayAgentPlannerFactory
+import com.friday.assistant.agent.PromptAgentPlanner
 import com.friday.assistant.ai.ApiInferenceService
+import com.friday.assistant.browser.BrowserActionExecutor
+import com.friday.assistant.browser.BrowserAgentEvent
+import com.friday.assistant.browser.BrowserAgentRunner
+import com.friday.assistant.browser.PromptBrowserPlanner
+import com.friday.assistant.browser.WebViewBrowserExecutor
+import com.friday.assistant.browser.BrowserAction
 import com.friday.assistant.ai.CredentialBinding
 import com.friday.assistant.ai.EndpointSecurity
 import com.friday.assistant.ai.LiteRtLmService
@@ -48,7 +61,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -98,6 +114,9 @@ data class ChatUiState(
     val settingsOpen: Boolean = false,
     val chatsStorageOpen: Boolean = false,
     val personaMemoryOpen: Boolean = false,
+    val agentModeEnabled: Boolean = false,
+    val agentSetupOpen: Boolean = false,
+    val agentTaskState: AgentUiState? = null,
     val inferenceMode: InferenceMode = InferenceMode.LOCAL,
     val apiConfig: ApiEndpointConfig = ApiEndpointConfig(),
     val metrics: GenerationMetrics = GenerationMetrics(),
@@ -165,9 +184,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val chatTemplateStore = ChatTemplateStore(application.applicationContext)
     private val memoryStore = MemoryStore(application.applicationContext)
     private val tts = TtsService(application.applicationContext)
+    private val agentSettingsStore = AgentSettingsStore(application.applicationContext)
     private var generationJob: Job? = null
     private val localModelLoadGate = LocalModelLoadGate()
     private var localModelLoadJob: Job? = null
+    private var pendingAgentGoal: String? = null
+    private var pendingBrowserGoal: String? = null
+    private var activeAgentController: AgentController? = null
+    private var activeWebViewBrowserExecutor: WebViewBrowserExecutor? = null
     private val generationId = AtomicLong(0L)
     @Volatile private var activeGenerationId: Long = 0L
     private val generationErrorLock = Any()
@@ -224,7 +248,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             memories = memorySnapshot.memories,
             pendingMemories = memorySnapshot.pending,
             speakReplies = savedSpeakReplies,
-            chatTemplates = ChatTemplateDefaults.builtIns + customTemplates
+            chatTemplates = ChatTemplateDefaults.builtIns + customTemplates,
+            agentModeEnabled = agentSettingsStore.isEnabled()
         )
         pushDiagnostics()
         if (loadedChat.requiresPersistence) {
@@ -456,11 +481,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleSettings(open: Boolean) {
-        _uiState.update { it.copy(settingsOpen = open, chatsStorageOpen = if (open) it.chatsStorageOpen else false, personaMemoryOpen = if (open) it.personaMemoryOpen else false) }
+        _uiState.update { state ->
+            val next = state.copy(
+                settingsOpen = open,
+                chatsStorageOpen = if (open) state.chatsStorageOpen else false,
+                personaMemoryOpen = if (open) state.personaMemoryOpen else false,
+                agentSetupOpen = if (open) state.agentSetupOpen else false
+            )
+            // When closing settings, re-sync agentModeEnabled to avoid stale chip
+            if (!open) next.copy(agentModeEnabled = agentSettingsStore.isEnabled()) else next
+        }
         if (open) pushDiagnostics()
     }
     fun openChatsStorage(open: Boolean) { _uiState.update { it.copy(chatsStorageOpen = open, personaMemoryOpen = false, settingsOpen = if (open) true else it.settingsOpen) } }
     fun openPersonaMemory(open: Boolean) { _uiState.update { it.copy(personaMemoryOpen = open, chatsStorageOpen = false, settingsOpen = if (open) true else it.settingsOpen) } }
+    fun openAgentSetup(open: Boolean) { _uiState.update { it.copy(agentSetupOpen = open, settingsOpen = if (open) true else it.settingsOpen) } }
+    fun closeAgentSetup() {
+        _uiState.update { it.copy(agentSetupOpen = false, agentModeEnabled = agentSettingsStore.isEnabled()) }
+    }
+    fun setAgentMode(enabled: Boolean) {
+        if (_uiState.value.isGenerating) return
+        agentSettingsStore.setEnabled(enabled)
+        _uiState.update { it.copy(agentModeEnabled = enabled) }
+    }
 
     // Supersedes any pending local load: cancels its job and invalidates its
     // generation so a stale completion is ignored entirely. Returns true when
@@ -1693,6 +1736,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun cancelActiveGeneration(markStopped: Boolean) {
+        pendingAgentGoal = null
+        pendingBrowserGoal = null
         val prevId = activeGenerationId
         if (prevId != 0L) {
             activeGenerationId = 0L
@@ -1725,10 +1770,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopGeneration() {
         if (!_uiState.value.isGenerating) return
+        activeAgentController?.cancel()
+        // Close the detached browser WebView before cancelling the run so a stop
+        // never leaves a live WebView behind (close() is idempotent on Main).
+        val browserExecutor = activeWebViewBrowserExecutor
+        activeWebViewBrowserExecutor = null
+        if (browserExecutor != null) {
+            viewModelScope.launch {
+                runCatching { browserExecutor.close() }
+            }
+        }
         cancelActiveGeneration(markStopped = true)
     }
 
     fun regenerateLastResponse() {
+        pendingAgentGoal = null
+        pendingBrowserGoal = null
         if (_uiState.value.isGenerating || _uiState.value.isMemoryBusy) return
         if (isLocalLoadSendBlocked()) {
             _uiState.update { it.copy(localModelLoadMessage = localBusySendMessage()) }
@@ -1741,6 +1798,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (lastAssistantIdx == -1 || lastUserIdx == -1 || lastUserIdx > lastAssistantIdx) return
         val prompt = session.messages[lastUserIdx].content
         val trimmed = session.messages.take(lastUserIdx + 1)
+        // M3: replay must keep the original routing. A stored "/browser X" turn has to
+        // regenerate as a browser task, not fall through to normal chat.
+        val replayedBrowserTurn = prompt.startsWith("/browser ") ||
+            session.messages[lastAssistantIdx].content.startsWith("Browser task:")
+        if (replayedBrowserTurn) {
+            pendingBrowserGoal = prompt.removePrefix("/browser ").trim()
+        }
         val assistantId = java.util.UUID.randomUUID().toString()
         val placeholder = ChatMessage(id = assistantId, role = ChatRole.ASSISTANT, content = "", isStreaming = true)
         _uiState.update { state ->
@@ -1938,6 +2002,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendMessage() {
+        pendingAgentGoal = null
+        pendingBrowserGoal = null
         val prompt = _uiState.value.input.trim()
         if (prompt.isBlank() || _uiState.value.isGenerating || _uiState.value.isMemoryBusy) return
         // Never generate from a local engine while a load is pending: the
@@ -1946,6 +2012,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (isLocalLoadSendBlocked()) {
             _uiState.update { it.copy(localModelLoadMessage = localBusySendMessage()) }
             return
+        }
+        // Detect browser request: /browser prefix
+        val isBrowserRequest = prompt.startsWith("/browser ")
+        // Detect agent request: /agent prefix or agentModeEnabled
+        val isAgentRequest = prompt.startsWith("/agent ") || _uiState.value.agentModeEnabled
+        if (isBrowserRequest) {
+            pendingBrowserGoal = prompt.removePrefix("/browser ").trim()
+            pendingAgentGoal = null
+        } else if (isAgentRequest) {
+            pendingAgentGoal = prompt.removePrefix("/agent ").trim()
+            pendingBrowserGoal = null
         }
         cancelActiveGeneration(markStopped = false)
 
@@ -2054,9 +2131,235 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val memories = generationSession?.let {
             MemoryContext.forSession(it, personaConfigSnapshot.useMemories, memoryItemsSnapshot)
         }.orEmpty()
-        _uiState.update { it.copy(metrics = GenerationMetrics(startedAtMs = start, modelName = modelName, mode = modeLabel)) }
-        Log.i("FRIDAY", "GEN: start mode=$modeLabel model=$modelName history=${history.size}")
+
+        // Compute browser goal BEFORE agent goal: (a) prompt "/browser " prefix, else (b) pendingBrowserGoal
+        val browserGoal = when {
+            prompt.startsWith("/browser ") -> prompt.removePrefix("/browser ").trim()
+            pendingBrowserGoal != null -> pendingBrowserGoal
+            else -> null
+        }
+        // Consumed on every path so a pending goal cannot leak into the next run.
+        pendingBrowserGoal = null
+        // Compute agent goal: (a) prompt "/agent " prefix, else (b) pendingAgentGoal, else (c) agentModeEnabled ? prompt : null
+        val agentGoal = when {
+            prompt.startsWith("/agent ") -> prompt.removePrefix("/agent ").trim()
+            pendingAgentGoal != null -> {
+                val goal = pendingAgentGoal
+                pendingAgentGoal = null
+                goal
+            }
+            _uiState.value.agentModeEnabled -> prompt
+            else -> null
+        }
+        // Priority: browserGoal (explicit /browser or pendingBrowser) wins over agentGoal
+        if (browserGoal != null) {
+            // Consume pendingAgentGoal on browser path too (no leak into next send)
+            pendingAgentGoal = null
+        } else if (pendingAgentGoal != null && agentGoal != null) {
+            pendingAgentGoal = null
+        }
+
+        // B4: a new run must never inherit the previous run's agent card, whichever
+        // branch it takes (mode switch, retry, regenerate).
+        _uiState.update {
+            it.copy(
+                metrics = GenerationMetrics(startedAtMs = start, modelName = modelName, mode = modeLabel),
+                agentTaskState = null
+            )
+        }
+        Log.i("FRIDAY", "GEN: start mode=$modeLabel model=$modelName history=${history.size} browser=${browserGoal != null} agent=${agentGoal != null}")
         generationJob = viewModelScope.launch {
+            // Browser branch FIRST when browserGoal != null
+            if (browserGoal != null) {
+                // Gate: agent must be enabled
+                if (!agentSettingsStore.isEnabled()) {
+                    val msg = "Agent is off. Enable it in Settings > Agent setup."
+                    if (isActiveGeneration(myId)) {
+                        appendToAssistant(sessionId, assistantId, msg, done = true, error = true)
+                    }
+                    return@launch
+                }
+                // Planner: uses same local/remote lambda as agent branch
+                val generate: suspend (String, String) -> String = when (modeSnapshot) {
+                    InferenceMode.REMOTE_API -> { system, user ->
+                        apiService.generateReply(user, emptyList(), apiConfigSnapshot, system, emptyList())
+                    }
+                    InferenceMode.LOCAL -> { system, user ->
+                        var latest = ""
+                        localService.generateReply(user, emptyList(), system, emptyList()).collect { latest = it }
+                        latest
+                    }
+                }
+                val browserPlanner = PromptBrowserPlanner(generate)
+                // Executor: detached WebView, no UI display in v1
+                val appContext = getApplication<Application>().applicationContext
+                val executor = WebViewBrowserExecutor(appContext)
+                activeWebViewBrowserExecutor = executor
+                var cumulative = StringBuilder("Browser task: $browserGoal")
+                try {
+                    val runner = BrowserAgentRunner(browserPlanner, executor, maxSteps = agentSettingsStore.maxSteps())
+                    val events = runner.run(browserGoal)
+                    var lines = mutableListOf<String>()
+                    events.collect { event ->
+                        if (!isActiveGeneration(myId)) return@collect
+                        when (event) {
+                            is BrowserAgentEvent.Started -> {
+                                lines = mutableListOf("Browser task: ${event.goal}")
+                                cumulative = StringBuilder(lines.joinToString("\n"))
+                                appendToAssistant(sessionId, assistantId, cumulative.toString(), done = false, error = false)
+                            }
+                            is BrowserAgentEvent.ActionPlanned -> {
+                                val label = browserActionLabel(event.action)
+                                lines = (lines.filterNot { it.startsWith("${event.step}.") } + "${event.step}. $label [planned]").toMutableList()
+                                cumulative = StringBuilder(lines.joinToString("\n"))
+                                appendToAssistant(sessionId, assistantId, cumulative.toString(), done = false, error = false)
+                            }
+                            is BrowserAgentEvent.ActionStarted -> {
+                                lines = (lines.filterNot { it.startsWith("${event.step}.") } + "${event.step}. ${browserActionLabel(event.action)} [running]").toMutableList()
+                                cumulative = StringBuilder(lines.joinToString("\n"))
+                                appendToAssistant(sessionId, assistantId, cumulative.toString(), done = false, error = false)
+                            }
+                            is BrowserAgentEvent.ActionCompleted -> {
+                                lines = (lines.filterNot { it.startsWith("${event.step}.") } + "${event.step}. ${browserActionLabel(event.action)} [done]").toMutableList()
+                                if (event.output != null && event.output.isNotBlank()) {
+                                    lines += "  Output: ${event.output.take(200)}"
+                                }
+                                cumulative = StringBuilder(lines.joinToString("\n"))
+                                appendToAssistant(sessionId, assistantId, cumulative.toString(), done = false, error = false)
+                            }
+                            is BrowserAgentEvent.ActionFailed -> {
+                                lines = (lines.filterNot { it.startsWith("${event.step}.") } + "${event.step}. ${browserActionLabel(event.action)} [failed] ${event.reason}").toMutableList()
+                                cumulative = StringBuilder(lines.joinToString("\n"))
+                                appendToAssistant(sessionId, assistantId, cumulative.toString(), done = false, error = false)
+                            }
+                            is BrowserAgentEvent.PlanningFailed -> {
+                                lines = (lines + "Planning failed: ${event.message}").toMutableList()
+                                cumulative = StringBuilder(lines.joinToString("\n"))
+                                appendToAssistant(sessionId, assistantId, cumulative.toString(), done = true, error = true)
+                                return@collect
+                            }
+                            is BrowserAgentEvent.Finished -> {
+                                val msg = if (event.awaitingUser) "Waiting for input: ${event.message}" else event.message
+                                lines = (lines + msg).toMutableList()
+                                cumulative = StringBuilder(lines.joinToString("\n"))
+                                appendToAssistant(sessionId, assistantId, cumulative.toString(), done = true, error = false)
+                                return@collect
+                            }
+                            is BrowserAgentEvent.Cancelled -> {
+                                lines = (lines + "Cancelled: ${event.reason}").toMutableList()
+                                cumulative = StringBuilder(lines.joinToString("\n"))
+                                appendToAssistant(sessionId, assistantId, cumulative.toString(), done = true, error = false)
+                                return@collect
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    if (isActiveGeneration(myId)) {
+                        val msg = cumulative.toString() + "\nCancelled"
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            appendToAssistant(sessionId, assistantId, msg, done = true, error = false)
+                        }
+                    }
+                    throw e
+                } finally {
+                    if (activeWebViewBrowserExecutor === executor) {
+                        activeWebViewBrowserExecutor = null
+                    }
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        executor.close()
+                    }
+                }
+                return@launch
+            }
+            // Agent branch FIRST when agentGoal != null
+            if (agentGoal != null) {
+                var controller: AgentController? = null
+                try {
+                    if (!agentSettingsStore.isEnabled()) {
+                        val msg = "Agent is off. Enable it in Settings > Agent setup."
+                        if (isActiveGeneration(myId)) {
+                            appendToAssistant(sessionId, assistantId, msg, done = true, error = true)
+                            _uiState.update { it.copy(agentTaskState = AgentUiState(
+                                status = AgentRunStatus.FAILED,
+                                goal = agentGoal,
+                                steps = emptyList(),
+                                message = msg
+                            )) }
+                        }
+                        return@launch
+                    }
+                    val planner: PromptAgentPlanner = when (modeSnapshot) {
+                        InferenceMode.REMOTE_API -> FridayAgentPlannerFactory.createRemotePlanner(apiService, apiConfigSnapshot)
+                        InferenceMode.LOCAL -> FridayAgentPlannerFactory.createSimplePlanner { system, user ->
+                            var latest = ""
+                            localService.generateReply(user, emptyList(), system, emptyList()).collect { latest = it }
+                            latest
+                        }
+                    }
+                    val screenSummary = try {
+                        // v1 limitation: while composing in Friday, the captured foreground
+                        // window is Friday itself, not the target app the user intends to
+                        // control. This will be addressed in a future iteration.
+                        AgentBridge.captureScreenText()
+                    } catch (e: Exception) {
+                        null
+                    }
+                    controller = AgentController(
+                        planner = planner,
+                        executor = AgentBridge::execute,
+                        maxSteps = agentSettingsStore.maxSteps()
+                    )
+                    activeAgentController = controller
+                    val job = controller.run(agentGoal, screenSummary, this)
+                    // Collect uiState until terminal
+                    controller.uiState.collect { agentUiState ->
+                        if (!isActiveGeneration(myId)) return@collect
+                        _uiState.update { it.copy(agentTaskState = agentUiState) }
+                        val status = agentUiState.status
+                        val isTerminal = status == AgentRunStatus.DONE || status == AgentRunStatus.FAILED || status == AgentRunStatus.CANCELLED || status == AgentRunStatus.WAITING_FOR_USER
+                        val render = buildString {
+                            append("Agent goal: ${agentUiState.goal}\n")
+                            if (agentUiState.steps.isNotEmpty()) {
+                                agentUiState.steps.forEach { step ->
+                                    append("${step.index}. ${step.label} [${step.status.name}]")
+                                    if (step.detail.isNotBlank()) append(" ${step.detail}")
+                                    append("\n")
+                                }
+                            }
+                            if (agentUiState.message.isNotBlank()) {
+                                append("\n${agentUiState.message}")
+                            }
+                        }
+                        appendToAssistant(sessionId, assistantId, render, done = isTerminal, error = status == AgentRunStatus.FAILED)
+                        if (isTerminal) return@collect
+                    }
+                } catch (e: CancellationException) {
+                    // Ensure final state is captured
+                    controller?.let { c ->
+                        val finalState = c.uiState.value
+                        _uiState.update { it.copy(agentTaskState = finalState) }
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    val msg = "Agent error: ${e.message ?: "Unexpected error"}"
+                    if (isActiveGeneration(myId)) {
+                        appendToAssistant(sessionId, assistantId, msg, done = true, error = true)
+                        _uiState.update { it.copy(agentTaskState = AgentUiState(
+                            status = AgentRunStatus.FAILED,
+                            goal = agentGoal,
+                            steps = emptyList(),
+                            message = msg
+                        )) }
+                    }
+                } finally {
+                    if (activeAgentController === controller) {
+                        activeAgentController = null
+                    }
+                }
+                // Agent branch handled; skip normal generation
+                return@launch
+            }
+
             val mode = modeSnapshot
             val apiConfig = apiConfigSnapshot
             val localStatus = localStatusSnapshot
@@ -2189,6 +2492,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    private fun browserActionLabel(action: com.friday.assistant.browser.BrowserAction): String = when (action) {
+        is com.friday.assistant.browser.BrowserAction.Navigate -> "Navigate to ${truncate(action.url, 60)}"
+        is com.friday.assistant.browser.BrowserAction.ClickText -> "Click \"${truncate(action.text, 40)}\""
+        is com.friday.assistant.browser.BrowserAction.TypeInto -> "Type into \"${truncate(action.targetHint, 40)}\""
+        is com.friday.assistant.browser.BrowserAction.ScrollDown -> "Scroll down"
+        is com.friday.assistant.browser.BrowserAction.ScrollUp -> "Scroll up"
+        is com.friday.assistant.browser.BrowserAction.Wait -> "Wait ${action.ms}ms"
+        is com.friday.assistant.browser.BrowserAction.ExtractText -> "Extract text"
+        is com.friday.assistant.browser.BrowserAction.GoBack -> "Go back"
+        is com.friday.assistant.browser.BrowserAction.AskUser -> "Ask user"
+        is com.friday.assistant.browser.BrowserAction.Done -> "Done"
+    }
+
+    private fun truncate(s: String, max: Int): String {
+        val safeMax = max.coerceAtLeast(1)
+        return if (s.length <= safeMax) s else s.substring(0, safeMax - 1) + "..."
     }
 
     private fun appendToAssistant(sessionId: String, messageId: String, content: String, done: Boolean, error: Boolean) {

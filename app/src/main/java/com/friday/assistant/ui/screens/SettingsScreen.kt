@@ -112,7 +112,7 @@ import com.friday.assistant.ui.theme.TelemetryCrimson
 import com.friday.assistant.ui.theme.TelemetryEmerald
 import kotlinx.coroutines.CancellationException
 
-private enum class SettingsPage { MAIN, PERSONA_MEMORY, CHATS_STORAGE }
+private enum class SettingsPage { MAIN, PERSONA_MEMORY, CHATS_STORAGE, AGENT_SETUP }
 
 /**
  * Executive settings host: owns the internal MAIN / PERSONA_MEMORY /
@@ -127,6 +127,7 @@ internal fun SettingsScreen(
     onBack: () -> Unit,
     onOpenChatsStorage: () -> Unit,
     onOpenPersonaMemory: () -> Unit,
+    onOpenAgentSetup: () -> Unit,
     onPathChange: (String) -> Unit,
     onGpuChange: (Boolean) -> Unit,
     onLoad: () -> Unit,
@@ -142,6 +143,7 @@ internal fun SettingsScreen(
     onRefreshModels: () -> Unit,
     onBackPersona: () -> Unit,
     onBackChats: () -> Unit,
+    onBackAgent: () -> Unit,
     onClearCurrentChat: (onResult: (Boolean) -> Unit) -> Unit,
     onClearAllChats: (onResult: (Boolean) -> Unit) -> Unit,
     onExportChats: () -> String,
@@ -162,6 +164,7 @@ internal fun SettingsScreen(
     val page = when {
         state.personaMemoryOpen -> SettingsPage.PERSONA_MEMORY
         state.chatsStorageOpen -> SettingsPage.CHATS_STORAGE
+        state.agentSetupOpen -> SettingsPage.AGENT_SETUP
         else -> SettingsPage.MAIN
     }
 
@@ -173,6 +176,7 @@ internal fun SettingsScreen(
             when (page) {
                 SettingsPage.PERSONA_MEMORY -> onBackPersona()
                 SettingsPage.CHATS_STORAGE -> onBackChats()
+                SettingsPage.AGENT_SETUP -> onBackAgent()
                 SettingsPage.MAIN -> onBack()
             }
         } catch (e: CancellationException) {
@@ -222,6 +226,7 @@ internal fun SettingsScreen(
                     onBack = onBack,
                     onOpenChatsStorage = onOpenChatsStorage,
                     onOpenPersonaMemory = onOpenPersonaMemory,
+                    onOpenAgentSetup = onOpenAgentSetup,
                     onPathChange = onPathChange,
                     onGpuChange = onGpuChange,
                     onLoad = onLoad,
@@ -251,6 +256,7 @@ internal fun SettingsScreen(
                     onApproveAllMemories = onApproveAllMemories,
                     onExtractMemories = onExtractMemories
                 )
+                SettingsPage.AGENT_SETUP -> AgentSetupScreen(onBack = onBackAgent)
                 SettingsPage.CHATS_STORAGE -> ChatsStorageScreen(
                     state = state,
                     onBack = onBackChats,
@@ -271,6 +277,7 @@ private fun SettingsMainPage(
     onBack: () -> Unit,
     onOpenChatsStorage: () -> Unit,
     onOpenPersonaMemory: () -> Unit,
+    onOpenAgentSetup: () -> Unit,
     onPathChange: (String) -> Unit,
     onGpuChange: (Boolean) -> Unit,
     onLoad: () -> Unit,
@@ -611,6 +618,13 @@ private fun SettingsMainPage(
                     title = "Persona & memory",
                     subtitle = "Behavior prompt, persistent memories, and on-chat extraction.",
                     onClick = onOpenPersonaMemory
+                )
+            }
+            item {
+                SettingsChevronRow(
+                    title = "Agent setup",
+                    subtitle = "Control apps on screen with agent tasks.",
+                    onClick = onOpenAgentSetup
                 )
             }
 
