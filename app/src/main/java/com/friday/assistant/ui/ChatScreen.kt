@@ -193,6 +193,7 @@ import com.friday.assistant.ui.theme.ObsidianVoid
 import com.friday.assistant.ui.components.TelemetryHeader
 import com.friday.assistant.ui.components.TypingDots
 import com.friday.assistant.ui.components.VoiceWaveform
+import com.friday.assistant.ui.components.AgentTaskCard
 import com.friday.assistant.ui.intro.LogoIntro
 import com.friday.assistant.ui.theme.CyanBorderGlow
 import com.friday.assistant.ui.theme.LegacyOnPrimaryDark
@@ -411,7 +412,8 @@ fun FridayApp(viewModel: ChatViewModel) {
                                 onNew = { viewModel.newSession() },
                                 onInputChange = viewModel::onInputChange,
                                 onSend = {
-                                    if (state.remoteApiKeyRequired) {
+                                    val isAgentRequest = state.agentModeEnabled || state.input.trim().startsWith("/agent ") || state.input.trim().startsWith("/browser ")
+                                    if (state.remoteApiKeyRequired && !isAgentRequest) {
                                         Toast.makeText(
                                             context,
                                             "Add an API key for ${state.selectedApiProvider.displayName} in Settings before sending.",
@@ -449,7 +451,8 @@ fun FridayApp(viewModel: ChatViewModel) {
                                 onUpdateTemplate = { id, title, body, description ->
                                     viewModel.updateTemplate(id, title, body, description)
                                 },
-                                onDeleteTemplate = viewModel::deleteTemplate
+                                onDeleteTemplate = viewModel::deleteTemplate,
+                                onToggleAgentMode = { viewModel.setAgentMode(!state.agentModeEnabled) }
                             )
                         }
                     }
@@ -468,6 +471,7 @@ fun FridayApp(viewModel: ChatViewModel) {
                     onBack = { viewModel.toggleSettings(false) },
                     onOpenChatsStorage = { viewModel.openChatsStorage(true) },
                     onOpenPersonaMemory = { viewModel.openPersonaMemory(true) },
+                    onOpenAgentSetup = { viewModel.openAgentSetup(true) },
                     onPathChange = viewModel::onModelPathChange,
                     onGpuChange = viewModel::onUseGpuChange,
                     onLoad = viewModel::loadModel,
@@ -483,6 +487,7 @@ fun FridayApp(viewModel: ChatViewModel) {
                     onRefreshModels = viewModel::refreshAvailableModels,
                     onBackPersona = { viewModel.openPersonaMemory(false) },
                     onBackChats = { viewModel.openChatsStorage(false) },
+                    onBackAgent = { viewModel.closeAgentSetup() },
                     onClearCurrentChat = { onResult ->
                         val messageIds = state.activeSession?.messages?.map { it.id }.orEmpty()
                         viewModel.clearCurrentSession { succeeded ->
@@ -1226,7 +1231,8 @@ private fun ChatScreen(
     onNewTemplate: () -> Unit,
     onCreateTemplate: (String, String, String) -> Boolean,
     onUpdateTemplate: (String, String, String, String) -> Boolean,
-    onDeleteTemplate: (String) -> Boolean
+    onDeleteTemplate: (String) -> Boolean,
+    onToggleAgentMode: () -> Unit
 ) {
     val session = state.activeSession
     val reducedMotion = rememberReducedMotion()
@@ -1986,6 +1992,15 @@ private fun ChatScreen(
                         }
                     )
                 }
+                state.agentTaskState?.takeIf { it.status != com.friday.assistant.agent.AgentRunStatus.IDLE }?.let { agentState ->
+                    com.friday.assistant.ui.components.AgentTaskCard(
+                        goal = agentState.goal,
+                        status = agentState.status,
+                        steps = agentState.steps,
+                        onCancel = { onStop() },
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
                 ComposerBar(
                     state = state,
                     value = state.input,
@@ -2002,6 +2017,7 @@ private fun ChatScreen(
                     onOpenModelPicker = { openModelPicker() },
                     onOpenSettings = onOpenSettings,
                     onCancelEdit = onCancelEdit,
+                    onToggleAgentMode = onToggleAgentMode,
                     modelChipFocusRequester = modelChipFocusRequester
                 )
             }
@@ -2060,7 +2076,8 @@ private fun ChatScreen(
                         reducedMotion = reducedMotion,
                         onSubmit = {
                             onInputChange(prompt)
-                            if (state.inferenceMode == InferenceMode.REMOTE_API && state.remoteApiKeyRequired) {
+                            val isAgentRequest = state.agentModeEnabled || prompt.startsWith("/agent ") || prompt.startsWith("/browser ")
+                            if (state.inferenceMode == InferenceMode.REMOTE_API && state.remoteApiKeyRequired && !isAgentRequest) {
                                 Toast.makeText(context, "Add an API key for ${state.selectedApiProvider.displayName} in Settings before sending.", Toast.LENGTH_LONG).show()
                             } else {
                                 onSend()
@@ -2885,7 +2902,9 @@ private fun ComposerContextBar(
     state: ChatUiState,
     focusRequester: FocusRequester,
     onOpenPicker: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onToggleAgentMode: () -> Unit,
+    isGenerating: Boolean
 ) {
     val remote = state.inferenceMode == InferenceMode.REMOTE_API
     val provider = state.selectedApiProvider
@@ -3001,6 +3020,44 @@ private fun ComposerContextBar(
                 )
             }
         }
+        // Agent mode chip
+        val agentChipEnabled = !isGenerating
+        Row(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(
+                    if (state.agentModeEnabled)
+                        StarkCyanPrimary.copy(alpha = if (agentChipEnabled) 0.12f else 0.06f)
+                    else
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (agentChipEnabled) 1f else 0.5f)
+                )
+                .border(
+                    1.dp,
+                    if (state.agentModeEnabled)
+                        CyanBorderGlow.copy(alpha = if (agentChipEnabled) 1f else 0.5f)
+                    else
+                        SpecularHighlightSubtle.copy(alpha = if (agentChipEnabled) 1f else 0.5f),
+                    RoundedCornerShape(999.dp)
+                )
+                .clickable(enabled = agentChipEnabled) { onToggleAgentMode() }
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .semantics(mergeDescendants = true) {
+                    contentDescription = if (state.agentModeEnabled) "Agent on, tap to disable" else "Agent off, tap to enable"
+                    role = Role.Button
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (state.agentModeEnabled) "Agent on" else "Agent off",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (state.agentModeEnabled)
+                    StarkCyanPrimary.copy(alpha = if (agentChipEnabled) 1f else 0.5f)
+                else
+                    TextSecondary.copy(alpha = if (agentChipEnabled) 1f else 0.5f),
+                maxLines = 1
+            )
+        }
         if (state.nextMessageConfigPending) {
             Row(
                 modifier = Modifier
@@ -3038,6 +3095,7 @@ private fun ComposerBar(
     onOpenModelPicker: () -> Unit,
     onOpenSettings: () -> Unit,
     onCancelEdit: () -> Unit,
+    onToggleAgentMode: () -> Unit,
     modelChipFocusRequester: FocusRequester
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -3064,7 +3122,9 @@ private fun ComposerBar(
             state = state,
             focusRequester = modelChipFocusRequester,
             onOpenPicker = onOpenModelPicker,
-            onOpenSettings = onOpenSettings
+            onOpenSettings = onOpenSettings,
+            onToggleAgentMode = onToggleAgentMode,
+            isGenerating = isGenerating
         )
         state.localModelLoadMessage?.takeIf { it.isNotBlank() }?.let { message ->
             Text(

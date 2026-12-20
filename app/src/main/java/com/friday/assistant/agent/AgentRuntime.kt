@@ -5,12 +5,14 @@ import kotlinx.coroutines.flow.flow
 
 sealed interface AgentEvent {
     data class Started(val goal: String) : AgentEvent
+    data class Plan(val actions: List<AgentAction>) : AgentEvent
     data class StepPlanned(val step: Int, val action: AgentAction) : AgentEvent
     data class StepStarted(val step: Int, val action: AgentAction) : AgentEvent
     data class StepCompleted(val step: Int, val action: AgentAction, val result: AgentActionResult) : AgentEvent
     data class StepFailed(val step: Int, val action: AgentAction, val error: String) : AgentEvent
     data class Finished(val message: String) : AgentEvent
     data class Cancelled(val reason: String) : AgentEvent
+    data class PlanningFailed(val message: String) : AgentEvent
 }
 
 data class AgentPlan(
@@ -34,19 +36,21 @@ class AgentRuntime(
     fun run(goal: String, initialScreenSummary: String? = null): Flow<AgentEvent> = flow {
         emit(AgentEvent.Started(goal))
         val plan = planner.plan(goal, initialScreenSummary).getOrElse { e ->
-            emit(AgentEvent.Cancelled("Planning failed: ${e.message ?: "unknown error"}"))
+            emit(AgentEvent.PlanningFailed("Planning failed: ${e.message ?: "unknown error"}"))
             return@flow
         }
         // Hard cap on plan size: refuse oversized plans before executing
         // anything, so a runaway planner cannot hold the device hostage.
         if (plan.actions.size > maxSteps) {
-            emit(AgentEvent.Cancelled("Plan has ${plan.actions.size} steps, exceeds max $maxSteps"))
+            emit(AgentEvent.PlanningFailed("Plan has ${plan.actions.size} steps, exceeds max $maxSteps"))
             return@flow
         }
+        // Emit the full plan so the controller can initialize all steps as PENDING.
+        emit(AgentEvent.Plan(plan.actions))
         for ((index, action) in plan.actions.withIndex()) {
             // Safety net in case the plan check is ever bypassed.
             if (index >= maxSteps) {
-                emit(AgentEvent.Cancelled("Step $maxSteps limit reached, stopping"))
+                emit(AgentEvent.PlanningFailed("Step $maxSteps limit reached, stopping"))
                 return@flow
             }
             emit(AgentEvent.StepPlanned(index + 1, action))
