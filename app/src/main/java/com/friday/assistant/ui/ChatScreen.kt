@@ -3,6 +3,7 @@ package com.friday.assistant.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.BackEventCompat
@@ -112,6 +113,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -166,8 +168,17 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.util.lerp
 import androidx.compose.ui.ExperimentalComposeUiApi
 import java.util.Locale
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.friday.assistant.R
+import com.friday.assistant.agent.AgentAction
+import com.friday.assistant.agent.AgentBridge
+import com.friday.assistant.agent.AgentCommand
+import com.friday.assistant.agent.AgentOnboardingPolicy
+import com.friday.assistant.agent.AgentReadiness
+import com.friday.assistant.agent.AgentSettingsStore
 import com.friday.assistant.data.ApiEndpointConfig
 import com.friday.assistant.data.ApiProviderCatalog
 import com.friday.assistant.data.ApiProviderId
@@ -250,6 +261,44 @@ fun FridayApp(viewModel: ChatViewModel) {
     // Same durable store the chat surface writes to; cleared alongside the
     // chat-management actions so wiped history leaves no orphaned metrics.
     val telemetryCache = remember { GenerationTelemetryCache.getInstance(context) }
+    // First-run agent guide state. Preference keys and the prompt decision live
+    // in AgentSettingsStore and AgentOnboardingPolicy; this screen only reads
+    // them and refreshes readiness when the app resumes (e.g. back from
+    // Android Accessibility settings).
+    val agentSettingsStore = remember { AgentSettingsStore(context) }
+    var onboardingAcknowledged by remember { mutableStateOf(agentSettingsStore.onboardingAcknowledged()) }
+    var agentServiceConnected by remember { mutableStateOf(AgentBridge.isServiceConnected()) }
+    var agentConfirmSensitive by remember { mutableStateOf(agentSettingsStore.confirmSensitiveActions()) }
+    val onboardingLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(onboardingLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onboardingAcknowledged = agentSettingsStore.onboardingAcknowledged()
+                agentServiceConnected = AgentBridge.isServiceConnected()
+                agentConfirmSensitive = agentSettingsStore.confirmSensitiveActions()
+            }
+        }
+        onboardingLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { onboardingLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    fun acknowledgeAgentOnboarding() {
+        agentSettingsStore.setOnboardingAcknowledged(true)
+        onboardingAcknowledged = true
+    }
+    fun openAccessibilitySettings() {
+        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            .onFailure {
+                Toast.makeText(context, "Could not open Accessibility settings", Toast.LENGTH_SHORT).show()
+            }
+    }
+    val agentReadiness = AgentReadiness(
+        accessibilityConnected = agentServiceConnected,
+        agentEnabled = state.agentModeEnabled,
+        modelReady = state.agentModelReady,
+        confirmSensitiveActions = agentConfirmSensitive
+    )
+    val showAgentOnboarding = state.bundledCopyProgress == null &&
+        AgentOnboardingPolicy.shouldPrompt(onboardingAcknowledged, agentReadiness)
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == android.app.Activity.RESULT_OK) {
@@ -412,7 +461,7 @@ fun FridayApp(viewModel: ChatViewModel) {
                                 onNew = { viewModel.newSession() },
                                 onInputChange = viewModel::onInputChange,
                                 onSend = {
-                                    val isAgentRequest = state.agentModeEnabled || state.input.trim().startsWith("/agent ") || state.input.trim().startsWith("/browser ")
+                                    val isAgentRequest = state.agentModeEnabled || AgentCommand.isCommand(state.input) || state.input.trim().startsWith("/browser ")
                                     if (state.remoteApiKeyRequired && !isAgentRequest) {
                                         Toast.makeText(
                                             context,
@@ -522,6 +571,160 @@ fun FridayApp(viewModel: ChatViewModel) {
                 )
             }
         }
+    }
+
+    // Sensitive agent action awaiting approval. Hoisted to the app root so
+    // the dialog shows over every destination (Chat, Settings, Preparing):
+    // a pending confirmation must never be invisible while the user
+    // navigates away. Dismissing the dialog denies the action, matching the
+    // conservative default; the agent run stops on the failed step either
+    // way the user answers. Resolution carries the request id, so a tap on
+    // a stale dialog can never answer a newer request.
+    state.agentConfirmation?.let { confirmation ->
+        val needsTypedPayloadNote = confirmation.action is AgentAction.TypeText
+        AlertDialog(
+            onDismissRequest = { viewModel.resolveAgentConfirmation(confirmation.id, false) },
+            title = { Text("Review agent action") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (confirmation.goal.isNotBlank()) {
+                        Text(
+                            text = "Task: ${confirmation.goal}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextTertiary
+                        )
+                    }
+                    Text(
+                        text = confirmation.description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary
+                    )
+                    if (confirmation.explanation.isNotBlank()) {
+                        Text(
+                            text = confirmation.explanation,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    }
+                    if (needsTypedPayloadNote) {
+                        Text(
+                            text = "The typed text is hidden here because it may be private.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextTertiary
+                        )
+                    }
+                    Text(
+                        text = "Allow once runs only this action. Deny and stop cancels the task.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextTertiary
+                    )
+                }
+            },
+            confirmButton = {
+                // contentDescription supplements (includes) the visible label
+                // rather than replacing it, so TalkBack still announces
+                // "Allow once" plus the consequence.
+                TextButton(
+                    onClick = { viewModel.resolveAgentConfirmation(confirmation.id, true) },
+                    modifier = Modifier.semantics { contentDescription = "Allow once, run this action" }
+                ) { Text("Allow once") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.resolveAgentConfirmation(confirmation.id, false) },
+                    modifier = Modifier.semantics { contentDescription = "Deny and stop, cancel this task" }
+                ) { Text("Deny and stop") }
+            }
+        )
+    }
+
+    if (showAgentOnboarding) {
+        AlertDialog(
+            onDismissRequest = { acknowledgeAgentOnboarding() },
+            title = { Text("Set up screen control") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Agent tasks can read the visible screen and tap or type in apps. " +
+                            "Nothing is blocked: you can keep chatting and set this up later.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    AgentReadinessRow(
+                        label = "Accessibility service",
+                        value = if (agentReadiness.accessibilityConnected) "Connected" else "Not connected",
+                        ready = agentReadiness.accessibilityConnected
+                    )
+                    if (!agentReadiness.accessibilityConnected) {
+                        TextButton(onClick = { openAccessibilitySettings() }) {
+                            Text("Open Accessibility settings")
+                        }
+                    }
+                    AgentReadinessRow(
+                        label = "Agent switch",
+                        value = if (agentReadiness.agentEnabled) "On" else "Off",
+                        ready = agentReadiness.agentEnabled
+                    )
+                    AgentReadinessRow(
+                        label = "Model / provider",
+                        value = if (agentReadiness.modelReady) "Ready" else "Not ready",
+                        ready = agentReadiness.modelReady
+                    )
+                    if (!agentReadiness.modelReady) {
+                        Text(
+                            text = "Choose a working local model or remote provider in Settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextTertiary
+                        )
+                    }
+                    AgentReadinessRow(
+                        label = "Sensitive actions",
+                        value = if (agentReadiness.confirmSensitiveActions) "Ask first" else "Run without asking",
+                        ready = agentReadiness.confirmSensitiveActions
+                    )
+                    Text(
+                        text = "Type a goal after /agent, for example /agent open Settings and turn on Wi-Fi.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextTertiary
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    acknowledgeAgentOnboarding()
+                    viewModel.toggleSettings(true)
+                    viewModel.openAgentSetup(true)
+                }) { Text("Review agent setup") }
+            },
+            dismissButton = {
+                TextButton(onClick = { acknowledgeAgentOnboarding() }) { Text("Not now") }
+            }
+        )
+    }
+}
+
+/**
+ * One read-only readiness row in the first-run agent guide: a label on the
+ * left and a colour-coded status on the right so the user can see exactly
+ * which setup step is still missing.
+ */
+@Composable
+private fun AgentReadinessRow(label: String, value: String, ready: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextPrimary
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (ready) StarkCyanPrimary else TelemetryAmber
+        )
     }
 }
 
@@ -1997,6 +2200,8 @@ private fun ChatScreen(
                         goal = agentState.goal,
                         status = agentState.status,
                         steps = agentState.steps,
+                        message = agentState.message,
+                        stoppedByUser = agentState.stoppedByUser,
                         onCancel = { onStop() },
                         modifier = Modifier.padding(bottom = 8.dp)
                     )

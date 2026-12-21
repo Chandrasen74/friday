@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -28,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,10 +68,15 @@ import com.friday.assistant.ui.theme.TextTertiary
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun AgentSetupScreen(onBack: () -> Unit) {
+internal fun AgentSetupScreen(
+    onBack: () -> Unit,
+    modelReady: Boolean = false
+) {
     val context = LocalContext.current
     val agentStore = remember { AgentSettingsStore(context) }
     var agentEnabled by remember { mutableStateOf(agentStore.isEnabled()) }
+    var confirmSensitive by remember { mutableStateOf(agentStore.confirmSensitiveActions()) }
+    var showDisableConfirmDialog by remember { mutableStateOf(false) }
     var serviceConnected by remember { mutableStateOf(false) }
 
     // Initial load of service connection state.
@@ -138,6 +145,21 @@ internal fun AgentSetupScreen(onBack: () -> Unit) {
             SettingsSectionHeader("AGENT CONTROL")
             ObsidianSurface(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "Before using /agent",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "The agent reads the current screen and can tap or type in other apps. " +
+                            "Check the three requirements: a working model/provider (local or remote), " +
+                            "the Accessibility service below, and the agent switch on. " +
+                            "You can leave the agent off and still use chat.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Spacer(Modifier.height(16.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -150,7 +172,8 @@ internal fun AgentSetupScreen(onBack: () -> Unit) {
                                 color = TextPrimary
                             )
                             Text(
-                                "Allow F.R.I.D.A.Y. to control apps on screen",
+                                if (serviceConnected) "Ready to control apps when requested"
+                                else "Requires the Accessibility service below",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextTertiary
                             )
@@ -171,10 +194,51 @@ internal fun AgentSetupScreen(onBack: () -> Unit) {
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "F.R.I.D.A.Y. can control apps on your screen when you ask it to. This requires the Accessibility permission.",
+                        "Sensitive actions are confirmed before the agent continues. " +
+                            "This covers /agent actions only; /browser tasks are not covered. " +
+                            "Turning confirmation off lets sensitive actions run without that pause.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
+                    Spacer(Modifier.height(16.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Confirm sensitive actions",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                "Ask before actions such as payment, submission, deletion, or sensitive typing",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextTertiary
+                            )
+                        }
+                        Switch(
+                            checked = confirmSensitive,
+                            onCheckedChange = { checked ->
+                                // Turning confirmation off is the risky direction:
+                                // ask once more (with the scope spelled out) before
+                                // disabling. Turning it back on is immediate.
+                                if (checked) {
+                                    confirmSensitive = true
+                                    agentStore.setConfirmSensitiveActions(true)
+                                } else {
+                                    showDisableConfirmDialog = true
+                                }
+                            },
+                            colors = androidx.compose.material3.SwitchDefaults.colors(
+                                checkedThumbColor = StarkCyanPrimary,
+                                checkedTrackColor = StarkCyanPrimary.copy(alpha = 0.32f),
+                                uncheckedThumbColor = TextTertiary,
+                                uncheckedTrackColor = TextTertiary.copy(alpha = 0.16f)
+                            )
+                        )
+                    }
                 }
             }
 
@@ -199,6 +263,33 @@ internal fun AgentSetupScreen(onBack: () -> Unit) {
                         )
                     }
                     Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (modelReady) StarkCyanPrimary else TextTertiary
+                                )
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            if (modelReady) "Model / provider ready"
+                            else "Model / provider not ready",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (modelReady) TextPrimary else TextTertiary
+                        )
+                    }
+                    if (!modelReady) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Load a local model or enter a working remote provider and API key in " +
+                                "Settings before starting an /agent task. Chat without /agent also needs a model.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextTertiary
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
                     ActionButton(
                         text = "Open Accessibility settings",
                         primary = true,
@@ -214,11 +305,38 @@ internal fun AgentSetupScreen(onBack: () -> Unit) {
             }
 
             Text(
-                "Only start agent tasks you trust. You can turn this off any time in Accessibility settings.",
+                "Keep confirmation on unless you are comfortable with the agent acting without approval. " +
+                    "Android may turn off Accessibility access after system or app changes; check the status above before a task.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextTertiary
             )
             Spacer(Modifier.height(8.dp))
         }
+    }
+
+    if (showDisableConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDisableConfirmDialog = false },
+            title = { Text("Turn off action confirmation?") },
+            text = {
+                Text(
+                    "Sensitive actions such as payments, deletion and sensitive typing " +
+                        "will run without asking first. This covers /agent actions only; " +
+                        "/browser tasks are not covered either way. You can turn it back on any time."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDisableConfirmDialog = false
+                    confirmSensitive = false
+                    agentStore.setConfirmSensitiveActions(false)
+                }) { Text("Turn off") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDisableConfirmDialog = false }) {
+                    Text("Keep confirmation on")
+                }
+            }
+        )
     }
 }

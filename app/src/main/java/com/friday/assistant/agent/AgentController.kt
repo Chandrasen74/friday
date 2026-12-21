@@ -14,7 +14,19 @@ import kotlinx.coroutines.launch
 enum class AgentRunStatus { IDLE, RUNNING, WAITING_FOR_USER, DONE, FAILED, CANCELLED }
 
 /** Lifecycle state of a single step inside an [AgentUiState]. */
-enum class StepStatus { PENDING, RUNNING, DONE, FAILED, CANCELLED }
+enum class StepStatus {
+    PENDING,
+    RUNNING,
+    DONE,
+    FAILED,
+    CANCELLED,
+
+    /**
+     * The step did not run because the user denied its confirmation (or never
+     * answered it). Distinct from [FAILED]: nothing broke, the user stopped it.
+     */
+    STOPPED
+}
 
 /** One planned/executed step as shown in the UI. */
 data class AgentStepUi(
@@ -29,7 +41,14 @@ data class AgentUiState(
     val status: AgentRunStatus = AgentRunStatus.IDLE,
     val goal: String = "",
     val steps: List<AgentStepUi> = emptyList(),
-    val message: String = ""
+    val message: String = "",
+    /**
+     * True when the run ended because the user denied a sensitive action or
+     * let its confirmation time out. The status stays [AgentRunStatus.FAILED]
+     * so existing terminal handling applies, but the UI should present the
+     * run as "Stopped" rather than an error.
+     */
+    val stoppedByUser: Boolean = false
 )
 
 /**
@@ -62,7 +81,8 @@ class AgentController(
                     status = AgentRunStatus.FAILED,
                     goal = "",
                     steps = emptyList(),
-                    message = "Goal is blank"
+                    message = "Goal is blank",
+                    stoppedByUser = false
                 )
             }
             return scope.launch { }
@@ -84,7 +104,8 @@ class AgentController(
                                 status = AgentRunStatus.RUNNING,
                                 goal = event.goal,
                                 steps = emptyList(),
-                                message = ""
+                                message = "Planning steps...",
+                                stoppedByUser = false
                             )
                         }
 
@@ -96,7 +117,7 @@ class AgentController(
                                     status = StepStatus.PENDING
                                 )
                             }
-                            state.copy(steps = steps)
+                            state.copy(steps = steps, message = "")
                         }
 
                         is AgentEvent.StepPlanned -> _uiState.update { state ->
@@ -122,8 +143,17 @@ class AgentController(
                         }
 
                         is AgentEvent.StepFailed -> {
+                            // A denied (or unanswered) confirmation is the
+                            // user stopping the run, not a malfunction: mark
+                            // the step STOPPED and remember why so the card
+                            // says "Stopped" instead of a red "Failed".
+                            val stoppedByUser = event.reason == AgentResultReason.DENIED ||
+                                event.reason == AgentResultReason.TIMED_OUT
                             updateStep(event.step) {
-                                it.copy(status = StepStatus.FAILED, detail = event.error)
+                                it.copy(
+                                    status = if (stoppedByUser) StepStatus.STOPPED else StepStatus.FAILED,
+                                    detail = event.error
+                                )
                             }
                             // Mark all later PENDING steps as CANCELLED (never run).
                             _uiState.update { state ->
@@ -136,6 +166,7 @@ class AgentController(
                                 }
                                 state.copy(
                                     status = AgentRunStatus.FAILED,
+                                    stoppedByUser = stoppedByUser,
                                     message = event.error,
                                     steps = updatedSteps
                                 )
@@ -163,9 +194,11 @@ class AgentController(
 
                         is AgentEvent.Cancelled -> _uiState.update { state ->
                             // The runtime emits Cancelled right after StepFailed;
-                            // a failed run must stay FAILED, not flip to CANCELLED.
+                            // a failed run must stay FAILED, not flip to CANCELLED,
+                            // and must keep the step's own message (a user stop
+                            // must not be prefixed with "Step N failed").
                             if (state.status == AgentRunStatus.FAILED) {
-                                state.copy(message = event.reason)
+                                state
                             } else {
                                 state.copy(status = AgentRunStatus.CANCELLED, message = event.reason)
                             }
@@ -175,7 +208,8 @@ class AgentController(
                             it.copy(
                                 status = AgentRunStatus.FAILED,
                                 message = event.message,
-                                steps = emptyList()
+                                steps = emptyList(),
+                                stoppedByUser = false
                             )
                         }
                     }
@@ -190,7 +224,11 @@ class AgentController(
             } catch (e: Exception) {
                 if (isCurrentJob(self)) {
                     _uiState.update {
-                        it.copy(status = AgentRunStatus.FAILED, message = e.message ?: "Unexpected error")
+                        it.copy(
+                            status = AgentRunStatus.FAILED,
+                            message = e.message ?: "Unexpected error",
+                            stoppedByUser = false
+                        )
                     }
                 }
             }
@@ -219,7 +257,9 @@ class AgentController(
     private fun actionLabel(action: AgentAction): String = when (action) {
         is AgentAction.Click -> "Click${targetSuffix(action.selector)}"
         is AgentAction.LongClick -> "Long press${targetSuffix(action.selector)}"
-        is AgentAction.TypeText -> "Type \"${action.text}\""
+        // The typed payload is masked: it can be a card number, password or
+        // OTP. The target label is kept via targetSuffix.
+        is AgentAction.TypeText -> "Type \"${SensitiveActionPolicy.maskedTypedText()}\"${targetSuffix(action.selector)}"
         is AgentAction.Scroll -> "Scroll ${action.direction.name.lowercase()}"
         is AgentAction.Swipe -> "Swipe"
         is AgentAction.Wait -> "Wait ${action.ms} ms"

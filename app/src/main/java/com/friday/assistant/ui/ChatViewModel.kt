@@ -4,13 +4,24 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.friday.assistant.agent.AgentAction
 import com.friday.assistant.agent.AgentBridge
+import com.friday.assistant.agent.AgentCapturePolicy
+import com.friday.assistant.agent.AgentCommand
+import com.friday.assistant.agent.AgentConfirmationFlow
+import com.friday.assistant.agent.AgentConfirmationGate
+import com.friday.assistant.agent.AgentConfirmationOutcome
+import com.friday.assistant.agent.AgentConfirmationRegistry
+import com.friday.assistant.agent.AgentConfirmationRequest
 import com.friday.assistant.agent.AgentController
+import com.friday.assistant.agent.AgentPresentation
 import com.friday.assistant.agent.AgentSettingsStore
 import com.friday.assistant.agent.AgentUiState
 import com.friday.assistant.agent.AgentRunStatus
 import com.friday.assistant.agent.FridayAgentPlannerFactory
 import com.friday.assistant.agent.PromptAgentPlanner
+import com.friday.assistant.agent.ScreenSummary
+import com.friday.assistant.agent.ScreenSummaryFormatter
 import com.friday.assistant.ai.ApiInferenceService
 import com.friday.assistant.browser.BrowserActionExecutor
 import com.friday.assistant.browser.BrowserAgentEvent
@@ -85,6 +96,31 @@ private const val LOCAL_MODEL_UNLOADING_SEND_MESSAGE =
 private const val LOCAL_MODEL_UNLOAD_FAILED_MESSAGE =
     "Could not unload the local model. Stop any active generation and try again."
 
+// A stuck confirmation dialog must never hang an agent run forever: after
+// this long the pending request times out (the step fails with the gate's
+// timeout message) and the run stops. Injected into AgentConfirmationFlow,
+// which owns the timeout/cancel/supersede lifecycle.
+private const val AGENT_CONFIRMATION_TIMEOUT_MS = 120_000L
+
+// Screen handoff for /agent. The composer is cleared in the same state update
+// that starts the run, but Compose recomposes asynchronously; the short settle
+// delay gives it a head start, then captureReadyScreen polls until the draft is
+// no longer in an editable field (up to the timeout) instead of trusting the
+// clock alone.
+private const val AGENT_PRE_CAPTURE_SETTLE_MS = 700L
+private const val AGENT_SCREEN_READY_TIMEOUT_MS = 1_500L
+private const val AGENT_SCREEN_READY_POLL_MS = 100L
+
+private const val AGENT_USAGE_MESSAGE =
+    "Add a goal after /agent, for example:\n" +
+        "/agent open Settings and turn on Wi-Fi\n\n" +
+        "If the agent is off, enable it in Settings > Agent setup. " +
+        "Sensitive actions ask for approval before they run."
+
+private const val AGENT_OWN_SCREEN_NOTE =
+    "Note: the captured screen is F.R.I.D.A.Y. itself, not another app. " +
+        "If the task targets another app, it is not open yet.\n"
+
 data class DiagnosticsInfo(
     val device: String = "",
     val androidVersion: String = "",
@@ -117,6 +153,7 @@ data class ChatUiState(
     val agentModeEnabled: Boolean = false,
     val agentSetupOpen: Boolean = false,
     val agentTaskState: AgentUiState? = null,
+    val agentConfirmation: AgentConfirmationRequest? = null,
     val inferenceMode: InferenceMode = InferenceMode.LOCAL,
     val apiConfig: ApiEndpointConfig = ApiEndpointConfig(),
     val metrics: GenerationMetrics = GenerationMetrics(),
@@ -165,6 +202,19 @@ data class ChatUiState(
             apiConfig.providerId != ApiProviderId.CUSTOM &&
             apiConfig.apiKey.isBlank()
 
+    /**
+     * True when the currently selected inference mode has a usable model or
+     * provider. Used only for readiness guidance (onboarding/setup); it never
+     * blocks chat or auto-enables anything.
+     */
+    val agentModelReady: Boolean
+        get() = when (inferenceMode) {
+            InferenceMode.REMOTE_API ->
+                apiConfig.isConfigured &&
+                    (apiConfig.providerId == ApiProviderId.CUSTOM || apiConfig.apiKey.isNotBlank())
+            InferenceMode.LOCAL -> modelStatus.isReady
+        }
+
     val sessionSearchResults: List<ConversationSearchResult>
         get() = ConversationSearch.searchConversations(sessions, sessionSearchQuery)
 
@@ -192,6 +242,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingBrowserGoal: String? = null
     private var activeAgentController: AgentController? = null
     private var activeWebViewBrowserExecutor: WebViewBrowserExecutor? = null
+    // Identity-guarded single slot for the pending sensitive-action
+    // confirmation. Each request has a unique id; only the request owning
+    // the slot can be resolved, so stale taps and double resolves are no-ops.
+    // Denied on cancel paths.
+    private val agentConfirmationRegistry = AgentConfirmationRegistry()
+    // Timeout/cancel/supersede lifecycle on top of the registry: publishes
+    // the dialog request, awaits the answer under AGENT_CONFIRMATION_TIMEOUT_MS
+    // and clears the slot on every exit path. Unit-tested with virtual time
+    // (see AgentConfirmationFlowTest).
+    private val agentConfirmationFlow = AgentConfirmationFlow(
+        registry = agentConfirmationRegistry,
+        timeoutMs = AGENT_CONFIRMATION_TIMEOUT_MS
+    )
     private val generationId = AtomicLong(0L)
     @Volatile private var activeGenerationId: Long = 0L
     private val generationErrorLock = Any()
@@ -1738,6 +1801,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun cancelActiveGeneration(markStopped: Boolean) {
         pendingAgentGoal = null
         pendingBrowserGoal = null
+        // A cancelled run must never keep waiting on its confirmation dialog.
+        denyPendingAgentConfirmation()
         val prevId = activeGenerationId
         if (prevId != 0L) {
             activeGenerationId = 0L
@@ -1781,6 +1846,123 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         cancelActiveGeneration(markStopped = true)
+    }
+
+    /**
+     * Resolves the pending sensitive-action confirmation from the UI. [id]
+     * must name the currently pending request (see [AgentConfirmationRequest.id]);
+     * a stale id, a double resolve, or an answer to a superseded request is a
+     * safe no-op. [allow] true lets the gated step run; false (including a
+     * dialog dismissal) denies it, the step fails and the agent run stops.
+     */
+    fun resolveAgentConfirmation(id: String, allow: Boolean) {
+        val resolved = agentConfirmationRegistry.resolve(id, allow)
+        if (!resolved) return
+        _uiState.update { state ->
+            if (state.agentConfirmation?.id == id) state.copy(agentConfirmation = null) else state
+        }
+    }
+
+    /**
+     * Denies whatever confirmation is pending, if any, without needing its
+     * id. Used by cancel/stop paths so a stopped run never leaves a dialog
+     * behind or hangs on a stale request.
+     */
+    private fun denyPendingAgentConfirmation() {
+        val deniedId = agentConfirmationRegistry.denyPending() ?: return
+        _uiState.update { state ->
+            if (state.agentConfirmation?.id == deniedId) state.copy(agentConfirmation = null) else state
+        }
+    }
+
+    /**
+     * Suspends the agent run until the user answers the confirmation dialog
+     * for [action], or [AGENT_CONFIRMATION_TIMEOUT_MS] elapses. The whole
+     * lifecycle (publish, timeout, supersede, cleanup) is owned by
+     * [AgentConfirmationFlow]; a timeout surfaces as
+     * [AgentConfirmationOutcome.TIMED_OUT] so the step can say
+     * "No answer in time" instead of blaming the user. [goal] is the task goal
+     * of the run this request belongs to, passed in per call (captured by the
+     * run's own gate closure) so the dialog shows the right task even if a
+     * newer run has started in the meantime.
+     */
+    private suspend fun requestAgentConfirmation(
+        action: AgentAction,
+        goal: String?
+    ): AgentConfirmationOutcome =
+        agentConfirmationFlow.request(
+            action = action,
+            goal = goal,
+            onRequest = { request ->
+                _uiState.update { it.copy(agentConfirmation = request) }
+            },
+            onCleared = {
+                _uiState.update { it.copy(agentConfirmation = null) }
+            }
+        )
+
+    /**
+     * Shows a short usage hint as an assistant message (never sent as chat)
+     * and clears the composer. Used for a bare `/agent` command with no goal.
+     */
+    private fun showAgentUsageHint() {
+        val hint = AGENT_USAGE_MESSAGE
+        _uiState.update { state ->
+            val session = state.activeSession
+            if (session == null) {
+                val created = ChatSession(
+                    title = "Agent",
+                    messages = listOf(ChatMessage(role = ChatRole.ASSISTANT, content = hint))
+                )
+                state.copy(
+                    input = "",
+                    sessions = listOf(created) + state.sessions,
+                    activeSessionId = created.id
+                )
+            } else {
+                state.copy(
+                    input = "",
+                    sessions = state.sessions.map { s ->
+                        if (s.id == session.id) {
+                            s.copy(
+                                messages = s.messages + ChatMessage(role = ChatRole.ASSISTANT, content = hint),
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        } else {
+                            s
+                        }
+                    }
+                )
+            }
+        }
+        persistChats()
+    }
+
+    /**
+     * Captures the current screen for planning once the handoff is ready.
+     * Keeps polling up to [AGENT_SCREEN_READY_TIMEOUT_MS] while the just-sent
+     * draft is still visible in an editable field, so a slow recomposition
+     * cannot hand the planner the composer draft. Returns the last snapshot
+     * (possibly still stale or null); [AgentCapturePolicy.validate] decides
+     * whether it is usable and produces the failure message otherwise.
+     */
+    private suspend fun captureReadyScreen(draft: String): ScreenSummary? {
+        if (!AgentBridge.isServiceConnected()) return null
+        fun capture(): ScreenSummary? = try {
+            AgentBridge.captureScreenSummary()
+        } catch (e: Exception) {
+            null
+        }
+        val deadline = System.currentTimeMillis() + AGENT_SCREEN_READY_TIMEOUT_MS
+        var summary = capture()
+        while (System.currentTimeMillis() < deadline) {
+            if (summary != null && !AgentCapturePolicy.editableContainsDraft(summary, draft)) {
+                return summary
+            }
+            delay(AGENT_SCREEN_READY_POLL_MS)
+            summary = capture()
+        }
+        return summary
     }
 
     fun regenerateLastResponse() {
@@ -2015,13 +2197,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         // Detect browser request: /browser prefix
         val isBrowserRequest = prompt.startsWith("/browser ")
-        // Detect agent request: /agent prefix or agentModeEnabled
-        val isAgentRequest = prompt.startsWith("/agent ") || _uiState.value.agentModeEnabled
+        // Detect agent request: standalone /agent token (with or without a
+        // trailing space) or agentModeEnabled. A bare /agent with no goal is
+        // still the command, never chat: show usage guidance and return.
+        val agentCommand = AgentCommand.parse(prompt)
         if (isBrowserRequest) {
             pendingBrowserGoal = prompt.removePrefix("/browser ").trim()
             pendingAgentGoal = null
-        } else if (isAgentRequest) {
-            pendingAgentGoal = prompt.removePrefix("/agent ").trim()
+        } else if (agentCommand != null) {
+            if (agentCommand.goal.isBlank()) {
+                showAgentUsageHint()
+                return
+            }
+            pendingAgentGoal = agentCommand.goal
+            pendingBrowserGoal = null
+        } else if (_uiState.value.agentModeEnabled) {
+            pendingAgentGoal = prompt
             pendingBrowserGoal = null
         }
         cancelActiveGeneration(markStopped = false)
@@ -2140,9 +2331,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         // Consumed on every path so a pending goal cannot leak into the next run.
         pendingBrowserGoal = null
-        // Compute agent goal: (a) prompt "/agent " prefix, else (b) pendingAgentGoal, else (c) agentModeEnabled ? prompt : null
+        // Compute agent goal: (a) standalone /agent command token, else (b) pendingAgentGoal, else (c) agentModeEnabled ? prompt : null
+        val parsedAgentCommand = AgentCommand.parse(prompt)
         val agentGoal = when {
-            prompt.startsWith("/agent ") -> prompt.removePrefix("/agent ").trim()
+            parsedAgentCommand != null -> parsedAgentCommand.goal.ifBlank { null }
             pendingAgentGoal != null -> {
                 val goal = pendingAgentGoal
                 pendingAgentGoal = null
@@ -2296,33 +2488,77 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             latest
                         }
                     }
-                    val screenSummary = try {
-                        // v1 limitation: while composing in Friday, the captured foreground
-                        // window is Friday itself, not the target app the user intends to
-                        // control. This will be addressed in a future iteration.
-                        AgentBridge.captureScreenText()
-                    } catch (e: Exception) {
-                        null
+                    // Screen handoff: the composer is cleared in the same state
+                    // update that starts the run, but Compose recomposes
+                    // asynchronously. Keep the short settle delay, then poll
+                    // until the just-sent draft is no longer in an editable
+                    // field (instead of trusting a fixed delay alone), and fail
+                    // with a clear message if the captured screen is not usable
+                    // (service gone, empty window, or stale draft still showing).
+                    delay(AGENT_PRE_CAPTURE_SETTLE_MS)
+                    val screenSummary = captureReadyScreen(agentGoal)
+                    val captureFailure = AgentCapturePolicy.validate(screenSummary, agentGoal)
+                    if (screenSummary == null || captureFailure != null) {
+                        val failure = captureFailure ?: AgentCapturePolicy.NO_SCREEN_MESSAGE
+                        if (isActiveGeneration(myId)) {
+                            appendToAssistant(sessionId, assistantId, failure, done = true, error = true)
+                            _uiState.update { it.copy(agentTaskState = AgentUiState(
+                                status = AgentRunStatus.FAILED,
+                                goal = agentGoal,
+                                steps = emptyList(),
+                                message = failure
+                            )) }
+                        }
+                        return@launch
                     }
+                    // v1 limitation: while composing in Friday, the captured
+                    // foreground window is Friday itself, not the target app.
+                    // Tell the planner explicitly when that is what it sees.
+                    val ownPackage = getApplication<Application>().packageName
+                    val screenText = buildString {
+                        if (screenSummary.packageName == ownPackage) append(AGENT_OWN_SCREEN_NOTE)
+                        append(ScreenSummaryFormatter.format(screenSummary))
+                    }
+                    // Sensitive actions (pay, submit, delete, type into card
+                    // fields, ...) are gated behind a user Allow/Deny dialog
+                    // while the confirmation setting is on. nodeId-only
+                    // actions are resolved against the live screen and failed
+                    // closed when no trustworthy label exists. Users who
+                    // disable confirmation opt out of the gate.
+                    // Scope note: this gate covers AgentAction steps only; the
+                    // /browser BrowserAction path runs outside it and is not
+                    // gated (documented limitation, see AgentConfirmationGate).
+                    val confirmationGate = AgentConfirmationGate(
+                        confirmEnabled = { agentSettingsStore.confirmSensitiveActions() },
+                        // Capture this run's goal in its own gate closure so a
+                        // late cleanup from an older run can never blank the
+                        // goal shown for a newer run's confirmation dialog.
+                        requestConfirmation = { action ->
+                            requestAgentConfirmation(action, goal = agentGoal)
+                        },
+                        resolveLabel = { selector -> AgentBridge.describeTarget(selector) }
+                    )
                     controller = AgentController(
                         planner = planner,
-                        executor = AgentBridge::execute,
+                        executor = { action ->
+                            confirmationGate.execute(action) { agentAction ->
+                                AgentBridge.execute(agentAction)
+                            }
+                        },
                         maxSteps = agentSettingsStore.maxSteps()
                     )
                     activeAgentController = controller
-                    val job = controller.run(agentGoal, screenSummary, this)
+                    controller.run(agentGoal, screenText, this)
                     // Collect uiState until terminal
                     controller.uiState.collect { agentUiState ->
                         if (!isActiveGeneration(myId)) return@collect
                         _uiState.update { it.copy(agentTaskState = agentUiState) }
-                        val status = agentUiState.status
-                        val isTerminal = status == AgentRunStatus.DONE || status == AgentRunStatus.FAILED || status == AgentRunStatus.CANCELLED || status == AgentRunStatus.WAITING_FOR_USER
+                        val isTerminal = AgentPresentation.isTerminal(agentUiState.status)
                         val render = buildString {
                             append("Agent goal: ${agentUiState.goal}\n")
                             if (agentUiState.steps.isNotEmpty()) {
                                 agentUiState.steps.forEach { step ->
-                                    append("${step.index}. ${step.label} [${step.status.name}]")
-                                    if (step.detail.isNotBlank()) append(" ${step.detail}")
+                                    append(AgentPresentation.transcriptLine(step))
                                     append("\n")
                                 }
                             }
@@ -2330,7 +2566,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 append("\n${agentUiState.message}")
                             }
                         }
-                        appendToAssistant(sessionId, assistantId, render, done = isTerminal, error = status == AgentRunStatus.FAILED)
+                        // A run the user stopped (denied/unanswered confirmation)
+                        // is presented as "Stopped" in the card; do not paint
+                        // the transcript bubble as a red error for it either.
+                        val isError = agentUiState.status == AgentRunStatus.FAILED && !agentUiState.stoppedByUser
+                        appendToAssistant(sessionId, assistantId, render, done = isTerminal, error = isError)
                         if (isTerminal) return@collect
                     }
                 } catch (e: CancellationException) {
@@ -2354,6 +2594,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 } finally {
                     if (activeAgentController === controller) {
                         activeAgentController = null
+                    }
+                    // Safety net, not the normal completion path: the normal
+                    // allow/deny/timeout/cancel cleanup inside
+                    // AgentConfirmationFlow.request already clears the dialog
+                    // on every regular exit. This only matters if a future
+                    // change ever leaves a request pending outside that
+                    // cleanup, so no run can end with a dialog behind. Guarded
+                    // by the generation id so a superseded run cannot clear a
+                    // newer run's pending request.
+                    if (isActiveGeneration(myId)) {
+                        denyPendingAgentConfirmation()
                     }
                 }
                 // Agent branch handled; skip normal generation

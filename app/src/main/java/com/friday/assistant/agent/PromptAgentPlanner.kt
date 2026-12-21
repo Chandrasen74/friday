@@ -190,11 +190,17 @@ class PromptAgentPlanner(
             - {"action":"ask_user","message":"question for the user","reason":"optional"}
 
             Selector format. A selector picks the target node(s) on screen:
-            - Prefer "resourceId" and/or "textContains", e.g.
+            - Always include at least one descriptive criterion when the screen
+              summary provides one for the target node. Prefer "resourceId",
+              "textContains", "text" or "contentDesc", e.g.
               {"selector":{"resourceId":"com.android.settings:id/title","textContains":"Battery"}}
-            - Use "nodeId" when the screen summary provides one (labels like [@7]):
-              {"selector":{"nodeId":7}}
-              nodeId is a direct reference and is preferred when available.
+            - "nodeId" (a summary label like [@7]) is only an extra hint: include
+              it alongside descriptive criteria, never on its own, e.g.
+              {"selector":{"nodeId":7,"contentDesc":"Send message"}}
+              A nodeId-only selector goes stale as soon as the screen changes and
+              cannot be re-resolved, so the executor fails. Never emit
+              {"selector":{"nodeId":7}} alone when the summary gives a label,
+              content-desc, resource-id or class name for the node.
             - "index" (optional, default 0) picks which match to use:
               {"selector":{"text":"OK","index":1}}
             - Available selector keys: text, textContains, contentDesc, resourceId,
@@ -212,6 +218,11 @@ class PromptAgentPlanner(
             5. Never invent selectors; only reference nodes present in the screen
                summary. If a needed node is not visible, scroll or read_screen first.
             6. If the goal is impossible or you need a decision, output ask_user.
+            7. Every "click", "long_click" and "type_text" selector must carry at
+               least one descriptive criterion (text, textContains, contentDesc,
+               resourceId or className) whenever the screen summary provides one
+               for the target node. Never rely on nodeId alone as the only
+               criterion when a descriptive criterion is available.
 
             Example response:
             ```json

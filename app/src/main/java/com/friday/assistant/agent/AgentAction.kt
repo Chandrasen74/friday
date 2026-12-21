@@ -11,7 +11,10 @@ package com.friday.assistant.agent
  * screen snapshot. When set it is a direct reference: the executor resolves
  * it against the current tree instead of scanning by criteria, and
  * [UiSelectorMatcher.matches] over live [android.view.accessibility.AccessibilityNodeInfo]
- * nodes ignores it (live nodes carry no stable screen-node id).
+ * nodes ignores it (live nodes carry no stable screen-node id). If the id is
+ * stale and the selector also carries descriptive criteria, the executor
+ * falls back to scanning by those criteria; a nodeId-only selector has no
+ * fallback (see [resolveSelector]).
  */
 data class UiSelector(
     val text: String? = null,
@@ -105,5 +108,27 @@ sealed interface AgentAction {
 data class AgentActionResult(
     val ok: Boolean,
     val message: String = "",
-    val screenSummary: String? = null
+    val screenSummary: String? = null,
+    /**
+     * Why the action did not run, when the UI should say more than "failed".
+     * A user denial or an unanswered confirmation is a deliberate stop, not a
+     * malfunction, so the run card renders it as "Stopped" instead of a red
+     * error.
+     */
+    val reason: AgentResultReason = AgentResultReason.OTHER
 )
+
+/** Non-error reasons an [AgentActionResult] can carry. */
+enum class AgentResultReason {
+    /** Any other failure (element not found, service gone, ...). */
+    OTHER,
+
+    /** The user denied the confirmation dialog. */
+    DENIED,
+
+    /** The confirmation dialog was never answered before its timeout. */
+    TIMED_OUT,
+
+    /** The confirmation could not be requested at all (broken UI wiring). */
+    CONFIRMATION_FAILED
+}

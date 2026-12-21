@@ -17,8 +17,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.friday.assistant.agent.AgentPresentation
 import com.friday.assistant.agent.AgentRunStatus
 import com.friday.assistant.agent.AgentStepUi
 import com.friday.assistant.agent.StepStatus
@@ -26,7 +30,18 @@ import com.friday.assistant.ui.theme.TelemetryEmerald
 
 /**
  * Compact card that summarises a running agent task: the goal, the overall
- * status, and the list of planned steps with their individual statuses.
+ * status, the latest progress/waiting/result message, and the list of planned
+ * steps with their individual statuses.
+ *
+ * A run ended by a denied or unanswered confirmation passes
+ * [stoppedByUser] = true and is shown as "Stopped" instead of a red "Failed".
+ * [com.friday.assistant.agent.AgentPresentation] is the single label mapping
+ * shared with the transcript.
+ *
+ * Screen-reader announcements: the run status, the progress/result message
+ * and the step list carry a polite live region, so TalkBack announces
+ * planning, step transitions, waiting, and the terminal result as they change
+ * without moving focus.
  *
  * A cancel button is shown only while the task is running and [onCancel] is
  * provided.
@@ -36,6 +51,8 @@ fun AgentTaskCard(
     goal: String,
     status: AgentRunStatus,
     steps: List<AgentStepUi>,
+    message: String = "",
+    stoppedByUser: Boolean = false,
     onCancel: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -61,9 +78,10 @@ fun AgentTaskCard(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = runStatusLabel(status),
+                    text = AgentPresentation.runStatusLabel(status, stoppedByUser),
                     style = MaterialTheme.typography.labelMedium,
-                    color = runStatusColor(status)
+                    color = runStatusColor(status, stoppedByUser),
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                 )
             }
             Spacer(Modifier.height(6.dp))
@@ -74,11 +92,22 @@ fun AgentTaskCard(
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
+            if (message.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                )
+            }
             if (steps.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
-                steps.forEach { step ->
-                    AgentStepRow(step = step)
-                    Spacer(Modifier.height(6.dp))
+                Column(modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+                    steps.forEach { step ->
+                        AgentStepRow(step = step)
+                        Spacer(Modifier.height(6.dp))
+                    }
                 }
             }
             if ((status == AgentRunStatus.RUNNING || status == AgentRunStatus.WAITING_FOR_USER) && onCancel != null) {
@@ -122,7 +151,7 @@ private fun AgentStepRow(step: AgentStepUi) {
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                text = stepStatusLabel(step.status),
+                text = AgentPresentation.stepStatusLabel(step.status),
                 style = MaterialTheme.typography.labelSmall,
                 color = stepStatusColor(step.status)
             )
@@ -142,31 +171,12 @@ private fun AgentStepRow(step: AgentStepUi) {
 }
 
 @Composable
-private fun runStatusLabel(status: AgentRunStatus): String = when (status) {
-    AgentRunStatus.IDLE -> "Idle"
-    AgentRunStatus.RUNNING -> "Running"
-    AgentRunStatus.WAITING_FOR_USER -> "Waiting for input"
-    AgentRunStatus.DONE -> "Done"
-    AgentRunStatus.FAILED -> "Failed"
-    AgentRunStatus.CANCELLED -> "Cancelled"
-}
-
-@Composable
-private fun runStatusColor(status: AgentRunStatus): Color = when (status) {
-    AgentRunStatus.RUNNING, AgentRunStatus.WAITING_FOR_USER -> MaterialTheme.colorScheme.primary
-    AgentRunStatus.DONE -> TelemetryEmerald
-    AgentRunStatus.FAILED -> MaterialTheme.colorScheme.error
-    AgentRunStatus.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
-    AgentRunStatus.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant
-}
-
-@Composable
-private fun stepStatusLabel(status: StepStatus): String = when (status) {
-    StepStatus.PENDING -> "Pending"
-    StepStatus.RUNNING -> "Running"
-    StepStatus.DONE -> "Done"
-    StepStatus.FAILED -> "Failed"
-    StepStatus.CANCELLED -> "Cancelled"
+private fun runStatusColor(status: AgentRunStatus, stoppedByUser: Boolean): Color = when {
+    stoppedByUser && status == AgentRunStatus.FAILED -> MaterialTheme.colorScheme.onSurfaceVariant
+    status == AgentRunStatus.RUNNING || status == AgentRunStatus.WAITING_FOR_USER -> MaterialTheme.colorScheme.primary
+    status == AgentRunStatus.DONE -> TelemetryEmerald
+    status == AgentRunStatus.FAILED -> MaterialTheme.colorScheme.error
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
 @Composable
@@ -174,6 +184,6 @@ private fun stepStatusColor(status: StepStatus): Color = when (status) {
     StepStatus.RUNNING -> MaterialTheme.colorScheme.primary
     StepStatus.DONE -> TelemetryEmerald
     StepStatus.FAILED -> MaterialTheme.colorScheme.error
-    StepStatus.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-    else -> MaterialTheme.colorScheme.onSurfaceVariant
+    StepStatus.CANCELLED, StepStatus.STOPPED -> MaterialTheme.colorScheme.onSurfaceVariant
+    StepStatus.PENDING -> MaterialTheme.colorScheme.onSurfaceVariant
 }

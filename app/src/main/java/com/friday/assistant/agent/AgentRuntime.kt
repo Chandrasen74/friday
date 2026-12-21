@@ -9,7 +9,12 @@ sealed interface AgentEvent {
     data class StepPlanned(val step: Int, val action: AgentAction) : AgentEvent
     data class StepStarted(val step: Int, val action: AgentAction) : AgentEvent
     data class StepCompleted(val step: Int, val action: AgentAction, val result: AgentActionResult) : AgentEvent
-    data class StepFailed(val step: Int, val action: AgentAction, val error: String) : AgentEvent
+    data class StepFailed(
+        val step: Int,
+        val action: AgentAction,
+        val error: String,
+        val reason: AgentResultReason = AgentResultReason.OTHER
+    ) : AgentEvent
     data class Finished(val message: String) : AgentEvent
     data class Cancelled(val reason: String) : AgentEvent
     data class PlanningFailed(val message: String) : AgentEvent
@@ -70,7 +75,7 @@ class AgentRuntime(
                     else -> Unit
                 }
             } else {
-                emit(AgentEvent.StepFailed(index + 1, action, result.message))
+                emit(AgentEvent.StepFailed(index + 1, action, result.message, result.reason))
                 emit(AgentEvent.Cancelled("Step ${index + 1} failed: ${result.message}"))
                 return@flow
             }
