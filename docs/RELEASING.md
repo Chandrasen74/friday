@@ -4,7 +4,7 @@ How a F.R.I.D.A.Y release is cut. No step here publishes anything by itself; pub
 
 ## 1. Version bump
 
-- In `app/build.gradle.kts` (`defaultConfig`): increment `versionCode` by 1 and set `versionName` to the new version (for example `0.11.1`).
+- In `app/build.gradle.kts` (`defaultConfig`): increment `versionCode` by 1 and set `versionName` to the new version (for example `0.12.2`).
 - In `README.md`: update the current source version line, the latest published release line, the download APK link and badge, the stated APK size if it changed materially, and the screenshot filenames and section text if screenshots are recaptured for the new version. Screenshot files embed the version in their names (`screenshots/*-v<version>.png`).
 - Confirm the bundled model files in `app/src/main/assets/models/` are the intended ones (see [MODELS.md](MODELS.md)); update the hash table there if they changed.
 
@@ -32,6 +32,8 @@ Release signing reads a git-ignored `keystore.properties` at the repo root, with
 
 Name the release APK `friday-v<version>-release.apk` (matching the README download link pattern) and compute its SHA-256:
 
+The `v0.12.2` published release asset is `app-release.apk` (~57 MB) and does **not** bundle `.litertlm` models, because CI/builds run on git sources only and the model files are gitignored. To ship a full APK with bundled Qwen3/Granite models, build locally with the `.litertlm` files present in `app/src/main/assets/models/` (see docs/MODELS.md), then name the signed artifact `friday-v0.12.2-release.apk`.
+
 ```bash
 # Windows (PowerShell)
 Get-FileHash app/build/outputs/apk/release/app-release.apk -Algorithm SHA256
@@ -43,8 +45,8 @@ shasum -a 256 app/build/outputs/apk/release/app-release.apk
 Publish with the GitHub CLI, including the checksum in the release notes:
 
 ```bash
-gh release create v0.11.1 app/build/outputs/apk/release/app-release.apk#friday-v0.11.1-release.apk \
-  --title "F.R.I.D.A.Y v0.11.1" \
+gh release create v0.12.2 app/build/outputs/apk/release/app-release.apk#friday-v0.12.2-release.apk \
+  --title "F.R.I.D.A.Y v0.12.2" \
   --notes-file RELEASE_NOTES.md
 ```
 

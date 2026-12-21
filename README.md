@@ -7,24 +7,24 @@
 <p align="center">Local-first Android assistant app built with Kotlin and Jetpack Compose.</p>
 
 <p align="center">
-  <a href="https://github.com/Chandrasen74/friday/releases/tag/v0.11.1"><img src="https://img.shields.io/github/v/release/Chandrasen74/friday?label=release" alt="Release" /></a>
+  <a href="https://github.com/Chandrasen74/friday/releases/tag/v0.12.2"><img src="https://img.shields.io/github/v/release/Chandrasen74/friday?label=release" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/platform-Android%208.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white" alt="Android 8.0+" />
 </p>
 
 **Repository:** https://github.com/Chandrasen74/friday  
 **Discussions:** [github.com/Chandrasen74/friday/discussions](https://github.com/Chandrasen74/friday/discussions) for questions, ideas, show and tell, and general chat.  
-**Current source version:** v0.11.1 (versionCode 42, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
-**Latest published release:** v0.11.1 (APK download below)
+**Current source version:** v0.12.2 (versionCode 45, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
+**Latest published release:** v0.12.2 (APK download below)
 
 ## Download
 
 <p align="left">
-  <a href="https://github.com/Chandrasen74/friday/releases/download/v0.11.1/friday-v0.11.1-release.apk"><img src="https://img.shields.io/badge/download-v0.11.1%20APK%20(~1.5%20GB)-3DDC84?logo=android&logoColor=white" alt="Download v0.11.1 APK" /></a>
+  <a href="https://github.com/Chandrasen74/friday/releases/download/v0.12.2/app-release.apk"><img src="https://img.shields.io/badge/download-v0.12.2%20APK%20(~57%20MB)-3DDC84?logo=android&logoColor=white" alt="Download v0.12.2 APK" /></a>
   <a href="https://github.com/Chandrasen74/friday/releases"><img src="https://img.shields.io/badge/all%20releases-GitHub-181717?logo=github&logoColor=white" alt="All releases" /></a>
 </p>
 
-The APK is large because it bundles Qwen3-0.6B and Granite 4.0 350M (int8 and fp16). No model download is required after install.
+The published v0.12.2 release APK (~57 MB) is built without bundled models (.litertlm files are excluded from git). For local inference, place .litertlm model files in app/src/main/assets/models/ (see docs/MODELS.md) or build locally with models present for a full APK.
 
 ## Description
 
@@ -36,15 +36,15 @@ F.R.I.D.A.Y is an on-device-first personal assistant for Android inspired by Ton
 
 ## Screenshots
 
-F.R.I.D.A.Y v0.11.1 on an Android 14 (API 34) emulator. The system status and navigation bars are cropped out, and the images are shown at 270 px wide. Sample conversations and replies use synthetic test content.
+F.R.I.D.A.Y v0.12.2 on an Android 14 (API 34) emulator. The system status and navigation bars are cropped out, and the images are shown at 270 px wide. Sample conversations and replies use synthetic test content.
 
 | Chat | Navigation drawer | Conversation search |
 | --- | --- | --- |
-| <img src="screenshots/chat-v0.11.1.png" width="270" alt="F.R.I.D.A.Y chat with a synthetic assistant reply" /> | <img src="screenshots/drawer-v0.11.1.png" width="270" alt="F.R.I.D.A.Y navigation drawer with incognito, search, templates, and settings" /> | <img src="screenshots/conversation-search-v0.11.1.png" width="270" alt="F.R.I.D.A.Y conversation search results" /> |
+| <img src="screenshots/chat-v0.12.2.png" width="270" alt="F.R.I.D.A.Y chat with a synthetic assistant reply" /> | <img src="screenshots/drawer-v0.12.2.png" width="270" alt="F.R.I.D.A.Y navigation drawer with incognito, search, templates, and settings" /> | <img src="screenshots/conversation-search-v0.12.2.png" width="270" alt="F.R.I.D.A.Y conversation search results" /> |
 
 | Chat templates | Settings | Storage and diagnostics |
 | --- | --- | --- |
-| <img src="screenshots/chat-templates-v0.11.1.png" width="270" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.11.1.png" width="270" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-storage-v0.11.1.png" width="270" alt="F.R.I.D.A.Y voice, memory, storage, and diagnostics settings" /> |
+| <img src="screenshots/chat-templates-v0.12.2.png" width="270" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.12.2.png" width="270" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-storage-v0.12.2.png" width="270" alt="F.R.I.D.A.Y voice, memory, storage, and diagnostics settings" /> |
 
 ## Features
 
@@ -92,7 +92,7 @@ From `app/build.gradle.kts`:
 ## Requirements and first launch
 
 - **Device:** Android 8.0+ (API 26+). Local inference is CPU-bound; performance depends on your hardware.
-- **Storage:** the v0.11.1 APK is ~1.5 GB. On first launch the app copies ~1.1 GB of bundled models into device storage, so allow roughly 2.6 GB of free space (install plus copied models) before opening.
+- **Storage:** the v0.12.2 release APK is ~57 MB (model-less). On first launch with models, the app copies ~1.1 GB of bundled models into device storage; allow roughly 2.6 GB free (install plus copied models) before opening.
 - **First launch:** the initial open can take several minutes and may appear unresponsive while bundled models are copied. This only happens once; subsequent launches are normal.
 - **Microphone (optional):** voice input uses on-device speech recognition and requests microphone access when used.
 - **Speech output (optional):** spoken replies use the device text-to-speech engine; availability and voice quality depend on installed TTS services.
@@ -133,9 +133,9 @@ Primary test device: **Samsung Galaxy M15 (SM-M156B)**, Exynos 1330, Android 16 
 
 ## Status
 
-Updated: 2026-11-25
+Updated: 2026-12-21
 
-- **Security remediation (landed on `main`):** F-1 through F-4 from the `friday-test-1-a1e22fc` audit are remediated in code (HTTPS-only endpoint policy, credential origin binding, bounded response parsing, and pending approval for remote-extracted memories). 44 JVM unit tests pass across 5 suites via `:app:testDebugUnitTest`.
+- **Security remediation (landed on `main`):** F-1 through F-4 from the `friday-test-1-a1e22fc` audit are remediated in code (HTTPS-only endpoint policy, credential origin binding, bounded response parsing, and pending approval for remote-extracted memories). 622 tests pass, lint 0 errors.
 - **Device validation (in progress):** Samsung Galaxy M15 (SM-M156B, Android 16) pass started. L-7 per-message copy and L-8 full export copy showed the expected primary-clipboard sink with logcat evidence; L-10 TTS dispatch was observed partially (Google TTS path on device). L-1 through L-6, L-9, L-11, and L-12 through L-16 remain pending device/OEM evidence.
 - **Emulator smoke (AOSP API 34, x86_64):** Install/launch, first-launch model copy, L-7 clipboard round-trip, and L-12 markdown custom-scheme dispatch to a dummy handler were confirmed. Emulator results are not representative for Samsung One UI clipboard/TTS/recognizer/backup behavior.
 - **Demo GIF:** Root README demo GIF replaced with a 4s Flow clip 1 portrait GIF (`pieces/friday-v092-demo/demo-preview-portrait.gif`). Watermark removed locally with LaMa ONNX (`Carve/LaMa-ONNX`) via `onnxruntime` CPU. This is a short clip preview, not the 52s deterministic reel.
