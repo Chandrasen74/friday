@@ -1,6 +1,6 @@
 # Privacy Policy
 
-F.R.I.D.A.Y (version 0.11.1 and later from this repository). Last updated: 2026-12-16.
+F.R.I.D.A.Y (version 0.12.2 and later from this repository). Last updated: 2026-12-21.
 
 F.R.I.D.A.Y is a local-first Android assistant. It has no account system, no ads, and no analytics SDKs. The developer does not operate a server for the app and does not receive your chats, prompts, or API keys. This policy describes what the app stores, what it sends, and to whom.
 

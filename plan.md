@@ -6,7 +6,7 @@ Ideas compared against the feature set described in `easy-developer1/jarvis-phon
 
 ## 1. First-launch bundled model copy progress (implemented)
 
-**Problem:** v0.11.1 bundles ~1.4 GB of models in the APK. On first launch the app copies ~1.1 GB (Qwen3 + Granite int8/fp16) from assets to device storage before models are available. This can take several minutes and previously looked frozen/unresponsive.
+**Problem:** v0.12.2 release APKs ship without bundled models (~57 MB). Local builds can bundle Qwen3-0.6B + Granite 4.0 350m (~1.4 GB total), which are copied to device storage on first launch (~1.1 GB) and can take several minutes, previously looking frozen/unresponsive.
 
 **Fix implemented:**
 - `LiteRtLmService.ensureBundledModels` now reports copy progress (file index/name, bytes copied/total, ~4 MB update interval) via callback.
