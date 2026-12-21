@@ -246,4 +246,64 @@ class SensitiveActionPolicyTest {
         assertEquals("Click \"target\"", SensitiveActionPolicy.describe(AgentAction.Click(UiSelector(nodeId = 1))))
         assertEquals("ReadScreen", SensitiveActionPolicy.describe(AgentAction.ReadScreen()))
     }
+
+    @Test
+    fun `explain names the risk category`() {
+        assertEquals(
+            SensitiveActionPolicy.PAYMENT_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(text = "Pay")))
+        )
+        assertEquals(
+            SensitiveActionPolicy.DESTRUCTIVE_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(text = "Delete")))
+        )
+        assertEquals(
+            SensitiveActionPolicy.CREDENTIAL_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.TypeText(UiSelector(text = "Password"), text = "x"))
+        )
+        assertEquals(
+            SensitiveActionPolicy.SHARING_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(text = "Send")))
+        )
+        assertEquals(
+            SensitiveActionPolicy.SHARING_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(text = "Submit")))
+        )
+    }
+
+    @Test
+    fun `explain prefers destructive over credential for delete account`() {
+        assertEquals(
+            SensitiveActionPolicy.DESTRUCTIVE_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(text = "Delete account")))
+        )
+    }
+
+    @Test
+    fun `explain classifies log out and log in variants`() {
+        assertEquals(
+            SensitiveActionPolicy.DESTRUCTIVE_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(text = "Log out")))
+        )
+        assertEquals(
+            SensitiveActionPolicy.CREDENTIAL_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(text = "Sign in")))
+        )
+    }
+
+    @Test
+    fun `explain falls back for unclassified or node id only actions`() {
+        assertEquals(
+            SensitiveActionPolicy.DEFAULT_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(nodeId = 7)))
+        )
+        assertEquals(
+            SensitiveActionPolicy.DEFAULT_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.Click(UiSelector(text = "Settings")))
+        )
+        assertEquals(
+            SensitiveActionPolicy.PAYMENT_EXPLANATION,
+            SensitiveActionPolicy.explain(AgentAction.TypeText(UiSelector(text = "Card number"), text = "4242"))
+        )
+    }
 }

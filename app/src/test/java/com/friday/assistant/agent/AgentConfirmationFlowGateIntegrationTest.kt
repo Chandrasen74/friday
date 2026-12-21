@@ -66,7 +66,7 @@ class AgentConfirmationFlowGateIntegrationTest {
         assertTrue(registry.resolve(published!!.id, false))
         job.join()
         assertFalse(result!!.ok)
-        assertEquals("Action denied by user", result!!.message)
+        assertEquals(AgentConfirmationGate.DENIED_MESSAGE, result!!.message)
         assertTrue(bridgeCalls.isEmpty())
         assertFalse(registry.isPending(published!!.id))
         // The resolve path already cleared the slot, so the flow's cleanup
@@ -87,7 +87,7 @@ class AgentConfirmationFlowGateIntegrationTest {
         job.join()
         assertFalse(result!!.ok)
         // The user must not be blamed for a timeout: its own message.
-        assertEquals("Confirmation timed out", result!!.message)
+        assertEquals(AgentConfirmationGate.TIMED_OUT_MESSAGE, result!!.message)
         assertTrue(bridgeCalls.isEmpty())
         assertFalse(registry.isPending(published!!.id))
         assertEquals(1, clearedCount)
@@ -106,7 +106,7 @@ class AgentConfirmationFlowGateIntegrationTest {
         // execute the bridge or clear the newer request's slot.
         firstJob.join()
         assertFalse(firstResult!!.ok)
-        assertEquals("Action denied by user", firstResult!!.message)
+        assertEquals(AgentConfirmationGate.DENIED_MESSAGE, firstResult!!.message)
         assertTrue(bridgeCalls.isEmpty())
         assertFalse(registry.isPending(firstId))
         assertTrue(registry.isPending(published!!.id))
@@ -123,8 +123,10 @@ class AgentConfirmationFlowGateIntegrationTest {
     fun `broken publish fails the step cleanly without reaching the bridge`() = runTest {
         // The flow's onRequest throws (broken UI wiring). The flow releases
         // its own slot and completes its deferred, the gate catches the
-        // rethrow and fails the step with "Confirmation failed" instead of
-        // letting a raw exception escape, and the bridge is never reached.
+        // rethrow and fails the step with
+        // AgentConfirmationGate.CONFIRMATION_FAILED_MESSAGE ("Could not ask for
+        // confirmation, so the task stopped.") instead of letting a raw
+        // exception escape, and the bridge is never reached.
         val brokenFlow = AgentConfirmationFlow(registry, timeoutMs = 30_000)
         val brokenGate = AgentConfirmationGate(
             confirmEnabled = { true },
@@ -141,7 +143,7 @@ class AgentConfirmationFlowGateIntegrationTest {
             AgentBridge.execute(agentAction)
         }
         assertFalse(result.ok)
-        assertEquals("Confirmation failed", result.message)
+        assertEquals(AgentConfirmationGate.CONFIRMATION_FAILED_MESSAGE, result.message)
         assertTrue(bridgeCalls.isEmpty())
         // The failed request left no pending slot behind.
         assertNull(registry.denyPending())

@@ -323,4 +323,83 @@ class AgentControllerTest {
         assertEquals("ok", final.steps[1].detail)
         assertEquals(StepStatus.CANCELLED, final.steps[2].status)
     }
+
+    @Test
+    fun `denied confirmation marks step STOPPED and run stoppedByUser`() = runTest {
+        val pay = AgentAction.Click(UiSelector(text = "Pay"))
+        val next = AgentAction.Click(UiSelector(text = "Next"))
+        val ctrl = AgentController(
+            planner = FakePlanner(Result.success(AgentPlan("pay", listOf(pay, next)))),
+            executor = { action ->
+                if (action == pay) AgentActionResult(
+                    ok = false,
+                    message = AgentConfirmationGate.DENIED_MESSAGE,
+                    reason = AgentResultReason.DENIED
+                ) else AgentActionResult(ok = true)
+            }
+        )
+
+        val job = ctrl.run("pay", scope = this)
+        job.join()
+
+        val final = ctrl.uiState.value
+        // Internal terminal status stays FAILED (existing handling), but the
+        // run is flagged and presented as Stopped, not an error.
+        assertEquals(AgentRunStatus.FAILED, final.status)
+        assertTrue(final.stoppedByUser)
+        assertEquals(AgentConfirmationGate.DENIED_MESSAGE, final.message)
+        assertEquals(StepStatus.STOPPED, final.steps[0].status)
+        assertEquals(StepStatus.CANCELLED, final.steps[1].status)
+        assertEquals("Stopped", AgentPresentation.runStatusLabel(final.status, final.stoppedByUser))
+    }
+
+    @Test
+    fun `timed out confirmation marks step STOPPED and run stoppedByUser`() = runTest {
+        val pay = AgentAction.Click(UiSelector(text = "Pay"))
+        val ctrl = AgentController(
+            planner = FakePlanner(Result.success(AgentPlan("pay", listOf(pay)))),
+            executor = {
+                AgentActionResult(
+                    ok = false,
+                    message = AgentConfirmationGate.TIMED_OUT_MESSAGE,
+                    reason = AgentResultReason.TIMED_OUT
+                )
+            }
+        )
+
+        val job = ctrl.run("pay", scope = this)
+        job.join()
+
+        val final = ctrl.uiState.value
+        assertEquals(AgentRunStatus.FAILED, final.status)
+        assertTrue(final.stoppedByUser)
+        assertEquals(AgentConfirmationGate.TIMED_OUT_MESSAGE, final.message)
+        assertEquals(StepStatus.STOPPED, final.steps[0].status)
+        assertEquals("Stopped", AgentPresentation.runStatusLabel(final.status, final.stoppedByUser))
+    }
+
+    @Test
+    fun `confirmation failed stays a visible failure and never stopped`() = runTest {
+        val pay = AgentAction.Click(UiSelector(text = "Pay"))
+        val ctrl = AgentController(
+            planner = FakePlanner(Result.success(AgentPlan("pay", listOf(pay)))),
+            executor = {
+                AgentActionResult(
+                    ok = false,
+                    message = AgentConfirmationGate.CONFIRMATION_FAILED_MESSAGE,
+                    reason = AgentResultReason.CONFIRMATION_FAILED
+                )
+            }
+        )
+
+        val job = ctrl.run("pay", scope = this)
+        job.join()
+
+        val final = ctrl.uiState.value
+        assertEquals(AgentRunStatus.FAILED, final.status)
+        assertFalse(final.stoppedByUser)
+        assertEquals(AgentConfirmationGate.CONFIRMATION_FAILED_MESSAGE, final.message)
+        assertEquals(StepStatus.FAILED, final.steps[0].status)
+        assertEquals("Failed", AgentPresentation.runStatusLabel(final.status, final.stoppedByUser))
+    }
 }

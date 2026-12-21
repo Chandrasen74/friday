@@ -256,7 +256,10 @@ internal fun SettingsScreen(
                     onApproveAllMemories = onApproveAllMemories,
                     onExtractMemories = onExtractMemories
                 )
-                SettingsPage.AGENT_SETUP -> AgentSetupScreen(onBack = onBackAgent)
+                SettingsPage.AGENT_SETUP -> AgentSetupScreen(
+                    onBack = onBackAgent,
+                    modelReady = state.agentModelReady
+                )
                 SettingsPage.CHATS_STORAGE -> ChatsStorageScreen(
                     state = state,
                     onBack = onBackChats,

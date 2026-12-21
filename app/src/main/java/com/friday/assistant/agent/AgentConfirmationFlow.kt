@@ -61,8 +61,15 @@ enum class AgentConfirmationOutcome {
  * Known limitations (documented, not addressed in this pass):
  * - Only [AgentAction]-based agent runs go through this flow. The /browser
  *   BrowserAction path (BrowserAgentRunner) is not covered by this gate.
- * - nodeId-only clicks are intentionally not sensitive (see
- *   [SensitiveActionPolicy]); the planner may emit them and they run ungated.
+ * - [SensitiveActionPolicy] classifies a nodeId-only target as not sensitive
+ *   by itself (it carries no label). [AgentConfirmationGate] resolves the
+ *   nodeId against the live screen first and classifies/describes the
+ *   resolved label; when no trustworthy label resolves, the gate fails closed
+ *   instead of running the action ungated, and after ALLOWED it re-resolves
+ *   the target after the settle delay and fails closed if the label is gone
+ *   or changed. The one exception is an action whose own reason already
+ *   proves sensitivity while no label resolves: it is confirmed by that
+ *   reason and is not re-verified (see [AgentConfirmationGate]).
  */
 class AgentConfirmationFlow(
     private val registry: AgentConfirmationRegistry,
@@ -79,14 +86,21 @@ class AgentConfirmationFlow(
      * fire when this request was superseded (the newer request owns the slot
      * and its dialog) or when a deny path already cleared the slot itself.
      *
+     * [goal] is the task goal shown in the dialog (trimmed and capped at
+     * [MAX_GOAL_CHARS]). It is passed per request so the caller's per-run
+     * value travels with this request instead of shared mutable state.
+     *
      * If [onRequest] itself throws (broken UI wiring), this request releases
      * its own slot and deferred so nothing leaks, then rethrows; the gate
-     * maps that to a clean "Confirmation failed" step result. A newer request
-     * that superseded this one in the meantime is never touched. [onCleared]
+     * maps that to a clean step result with
+     * [AgentConfirmationGate.CONFIRMATION_FAILED_MESSAGE] ("Could not ask for
+     * confirmation, so the task stopped."). A newer request that superseded
+     * this one in the meantime is never touched. [onCleared]
      * does not fire on this path: no dialog was published.
      */
     suspend fun request(
         action: AgentAction,
+        goal: String? = null,
         onRequest: (AgentConfirmationRequest) -> Unit,
         onCleared: () -> Unit = {}
     ): AgentConfirmationOutcome {
@@ -101,7 +115,9 @@ class AgentConfirmationFlow(
                 AgentConfirmationRequest(
                     id = id,
                     action = action,
-                    description = SensitiveActionPolicy.describe(action)
+                    description = SensitiveActionPolicy.describe(action),
+                    goal = goal?.trim().orEmpty().take(MAX_GOAL_CHARS),
+                    explanation = SensitiveActionPolicy.explain(action)
                 )
             )
         } catch (e: Exception) {
@@ -145,5 +161,10 @@ class AgentConfirmationFlow(
             deferred.complete(false)
             if (registry.clearIf(id)) onCleared()
         }
+    }
+
+    private companion object {
+        /** Keeps the goal line in the dialog readable. */
+        const val MAX_GOAL_CHARS = 160
     }
 }

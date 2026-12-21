@@ -63,6 +63,28 @@ class AccessibilityActionExecutor(
         }
     }
 
+    /**
+     * Resolves a trustworthy, user-visible label for [selector] against the
+     * current tree, or null when the selector does not resolve or the node has
+     * no usable label. Only text, content description and view id count: a
+     * generic class name ("android.widget.FrameLayout") is not a trustworthy
+     * description for a confirmation dialog, so it is never returned. Used by
+     * [AgentBridge.describeTarget] to gate nodeId-only actions.
+     */
+    fun labelFor(
+        selector: UiSelector,
+        currentRoot: () -> AccessibilityNodeInfo?
+    ): String? {
+        val node = findNode(currentRoot(), selector) ?: return null
+        return try {
+            node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: node.viewIdResourceName?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     // region Click / LongClick
 
     private suspend fun click(

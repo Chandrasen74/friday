@@ -46,6 +46,18 @@ object AgentBridge {
         AccessibilityActionExecutor { FridayAccessibilityService.instance }
 
     /**
+     * Resolves a trustworthy label for [selector] against the live screen, or
+     * null when the service is gone or the node has no usable label. The
+     * confirmation gate uses this to classify and describe nodeId-only
+     * actions, and fails closed when it returns null.
+     */
+    fun describeTarget(selector: UiSelector): String? {
+        val service = FridayAccessibilityService.instance ?: return null
+        return AccessibilityActionExecutor { service }
+            .labelFor(selector) { service.rootInActiveWindow }
+    }
+
+    /**
      * Performs [action] against the live UI. Returns a failed result when the
      * accessibility service is not connected; otherwise delegates to the
      * executor with a single captured service instance to avoid TOCTOU between

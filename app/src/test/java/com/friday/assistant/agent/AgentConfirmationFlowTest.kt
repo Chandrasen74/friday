@@ -65,6 +65,31 @@ class AgentConfirmationFlowTest {
     }
 
     @Test
+    fun `request carries goal explanation and masked description`() = runTest {
+        val registry = AgentConfirmationRegistry()
+        val flow = AgentConfirmationFlow(registry, timeoutMs = 60_000)
+        var published: AgentConfirmationRequest? = null
+        val job = launch {
+            flow.request(
+                action = AgentAction.TypeText(UiSelector(text = "Card number"), text = "4242424242424242"),
+                goal = "buy a ticket",
+                onRequest = { published = it }
+            )
+        }
+        runCurrent()
+        val request = published!!
+        assertEquals("buy a ticket", request.goal)
+        assertEquals(SensitiveActionPolicy.PAYMENT_EXPLANATION, request.explanation)
+        assertEquals(
+            "Type \"${SensitiveActionPolicy.TYPED_TEXT_MASK}\" into \"Card number\"",
+            request.description
+        )
+        assertFalse(request.description.contains("4242"))
+        assertTrue(registry.resolve(request.id, false))
+        job.join()
+    }
+
+    @Test
     fun `timeout times out and clears the pending request`() = runTest {
         val registry = AgentConfirmationRegistry()
         val flow = AgentConfirmationFlow(registry, timeoutMs = 60_000)
@@ -255,5 +280,47 @@ class AgentConfirmationFlowTest {
         assertFalse(registry.resolve(publishedId!!, false))
         job.join()
         assertEquals(AgentConfirmationOutcome.ALLOWED, outcome)
+    }
+
+    @Test
+    fun `answer arriving after timeout is rejected`() = runTest {
+        val registry = AgentConfirmationRegistry()
+        val flow = AgentConfirmationFlow(registry, timeoutMs = 60_000)
+        var outcome: AgentConfirmationOutcome? = null
+        var publishedId: String? = null
+        val job = launch {
+            outcome = flow.request(payClick, onRequest = { publishedId = it.id })
+        }
+        runCurrent()
+        advanceUntilIdle()
+        job.join()
+        assertEquals(AgentConfirmationOutcome.TIMED_OUT, outcome)
+        assertFalse(registry.resolve(publishedId!!, true))
+        assertFalse(registry.isPending(publishedId!!))
+    }
+
+    @Test
+    fun `late answer from superseded dialog cannot resolve the newer request`() = runTest {
+        val registry = AgentConfirmationRegistry()
+        val flow = AgentConfirmationFlow(registry, timeoutMs = 60_000)
+        var firstId: String? = null
+        var secondId: String? = null
+        var secondOutcome: AgentConfirmationOutcome? = null
+        val firstJob = launch {
+            flow.request(payClick, onRequest = { firstId = it.id })
+        }
+        runCurrent()
+        val secondJob = launch {
+            secondOutcome = flow.request(deleteClick, onRequest = { secondId = it.id })
+        }
+        runCurrent()
+        firstJob.join()
+        // The first dialog's Allow tap arrives late: it must be ignored and
+        // must not answer the newer request.
+        assertFalse(registry.resolve(firstId!!, true))
+        assertTrue(registry.isPending(secondId!!))
+        assertTrue(registry.resolve(secondId!!, false))
+        secondJob.join()
+        assertEquals(AgentConfirmationOutcome.DENIED, secondOutcome)
     }
 }

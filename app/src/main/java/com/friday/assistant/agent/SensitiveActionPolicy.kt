@@ -19,17 +19,17 @@ package com.friday.assistant.agent
  * because the underscore is a boundary.
  *
  * Conservative by design: a Click/LongClick/TypeText whose only descriptor is
- * a [UiSelector.nodeId] (no reason, text, textContains, contentDesc,
- * className or resourceId) is treated as NOT sensitive so the gate does not
- * block every step the planner produces. Known limitation: the planner may
- * emit such nodeId-only references, and they intentionally bypass the
- * confirmation dialog (there is no descriptive label to show) until a future
- * pass gives them resolvable labels. The /browser BrowserAction path is
- * likewise not covered by this policy or the AgentConfirmationGate.
+ * a [UiSelector.nodeId] has nothing here to classify, so this policy reports
+ * it as NOT sensitive. That is not a bypass: [AgentConfirmationGate] resolves
+ * the nodeId against the live screen first, classifies the resolved label,
+ * and fails closed (blocks) when no trustworthy label can be resolved while
+ * confirmation is on. The /browser BrowserAction path is still not covered by
+ * this policy or the gate (documented limitation).
  *
  * Typed payloads are never rendered: [describe] shows a fixed mask
  * ([TYPED_TEXT_MASK]) instead of the typed text, which can be a card number,
- * password or OTP.
+ * password or OTP. [explain] adds a short reason (money, deletion, account,
+ * publishing) so the confirmation dialog says why the action needs approval.
  *
  * Pure Kotlin: no Android types.
  */
@@ -82,6 +82,53 @@ object SensitiveActionPolicy {
         is AgentAction.TypeText -> "Type \"${maskedTypedText()}\" into \"${labelOf(action.selector, action.reason) ?: "field"}\""
         else -> action.reason ?: action::class.simpleName.orEmpty()
     }
+
+    /**
+     * Short explanation of why [action] is gated, for the confirmation dialog.
+     * Category order matters: a "delete account" is described as a deletion
+     * (the destructive effect), not merely an account change.
+     */
+    fun explain(action: AgentAction): String {
+        val candidates = sensitiveCandidates(action) ?: return DEFAULT_EXPLANATION
+        val tokens = candidates.flatMap { tokenize(it) }.toSet()
+        val hasLogOut = tokens.contains("logout") ||
+            (tokens.contains("log") && tokens.contains("out")) ||
+            (tokens.contains("sign") && tokens.contains("out"))
+        val hasLogIn = tokens.contains("login") ||
+            (tokens.contains("log") && tokens.contains("in")) ||
+            (tokens.contains("sign") && tokens.contains("in"))
+        return when {
+            tokens.any { it in PAYMENT_TOKENS } -> PAYMENT_EXPLANATION
+            tokens.any { it in DESTRUCTIVE_TOKENS } || hasLogOut -> DESTRUCTIVE_EXPLANATION
+            tokens.any { it in CREDENTIAL_TOKENS } || hasLogIn -> CREDENTIAL_EXPLANATION
+            tokens.any { it in SHARING_TOKENS } -> SHARING_EXPLANATION
+            else -> DEFAULT_EXPLANATION
+        }
+    }
+
+    const val PAYMENT_EXPLANATION = "This can move money or complete a purchase."
+    const val DESTRUCTIVE_EXPLANATION = "This can delete or change your data."
+    const val CREDENTIAL_EXPLANATION = "This can change your account or sign-in."
+    const val SHARING_EXPLANATION = "This can send or publish something on your behalf."
+    const val DEFAULT_EXPLANATION = "This can change things outside this chat."
+
+    private val PAYMENT_TOKENS: Set<String> = setOf(
+        "pay", "payment", "checkout", "purchase", "buy", "order", "transfer",
+        "wire", "withdraw", "deposit", "invoice", "refund", "card", "cvv",
+        "cvc", "escrow"
+    )
+
+    private val DESTRUCTIVE_TOKENS: Set<String> = setOf(
+        "delete", "remove", "revoke", "logout"
+    )
+
+    private val CREDENTIAL_TOKENS: Set<String> = setOf(
+        "password", "pin", "otp", "auth", "security", "account", "login", "verify"
+    )
+
+    private val SHARING_TOKENS: Set<String> = setOf(
+        "send", "share", "publish", "post", "submit", "approve", "approval", "sign"
+    )
 
     /**
      * Descriptive strings to scan for [action], or null when the action can
