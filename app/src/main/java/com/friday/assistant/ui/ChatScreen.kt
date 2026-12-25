@@ -193,8 +193,10 @@ import com.friday.assistant.data.IncognitoPolicy
 import com.friday.assistant.data.MemoryItem
 import com.friday.assistant.data.ModelStatus
 import com.friday.assistant.intents.QuickIntentParser
+import com.friday.assistant.setup.StartupSetupStore
 import com.friday.assistant.ui.theme.FridayDisplayFont
 import com.friday.assistant.ui.screens.PreparingScreen
+import com.friday.assistant.ui.screens.StartupSetupScreen
 import com.friday.assistant.ui.screens.SettingsScreen
 import com.friday.assistant.ui.screens.ActionButton
 import com.friday.assistant.ui.telemetry.GenerationTelemetryCache
@@ -241,16 +243,25 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private sealed interface AppDestination {
     data object Preparing : AppDestination
+    data object StartupSetup : AppDestination
     data object Chat : AppDestination
     data object Settings : AppDestination
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-fun FridayApp(viewModel: ChatViewModel) {
+fun FridayApp(
+    viewModel: ChatViewModel,
+    wakeWordRequest: Boolean = false,
+    onWakeWordRequestHandled: () -> Unit = {}
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val startupSetupContext = LocalContext.current
+    val startupSetupStore = remember { StartupSetupStore(startupSetupContext) }
+    var startupSetupDone by remember { mutableStateOf(startupSetupStore.isDone()) }
     val destination = when {
         state.bundledCopyProgress != null -> AppDestination.Preparing
+        !startupSetupDone -> AppDestination.StartupSetup
         state.settingsOpen -> AppDestination.Settings
         else -> AppDestination.Chat
     }
@@ -300,6 +311,7 @@ fun FridayApp(viewModel: ChatViewModel) {
         confirmSensitiveActions = agentConfirmSensitive
     )
     val showAgentOnboarding = state.bundledCopyProgress == null &&
+        startupSetupDone &&
         AgentOnboardingPolicy.shouldPrompt(onboardingAcknowledged, agentReadiness)
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -323,6 +335,13 @@ fun FridayApp(viewModel: ChatViewModel) {
             speechLauncher.launch(intent)
         } catch (e: ActivityNotFoundException) {
             Toast.makeText(context, "Speech recognition not available on this device", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(wakeWordRequest, state.bundledCopyProgress, startupSetupDone) {
+        if (wakeWordRequest && state.bundledCopyProgress == null && startupSetupDone) {
+            onWakeWordRequestHandled()
+            launchSpeechInput()
         }
     }
 
@@ -382,6 +401,15 @@ fun FridayApp(viewModel: ChatViewModel) {
                 state.bundledCopyProgress?.let { progress ->
                     PreparingScreen(progress = progress)
                 }
+            }
+            AppDestination.StartupSetup -> {
+                StartupSetupScreen(
+                    viewModel = viewModel,
+                    onDone = {
+                        startupSetupStore.setDone(true)
+                        startupSetupDone = true
+                    }
+                )
             }
             AppDestination.Chat -> {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -540,6 +568,7 @@ fun FridayApp(viewModel: ChatViewModel) {
                     onTtsPitchChange = viewModel::onTtsPitchChange,
                     onTtsLanguageChange = viewModel::onTtsLanguageChange,
                     onPreviewTtsVoice = viewModel::previewTtsVoice,
+                    onWakeWordChange = viewModel::setWakeWordEnabled,
                     onTestApi = viewModel::testApiEndpoint,
                     onRefreshModels = viewModel::refreshAvailableModels,
                     onBackPersona = { viewModel.openPersonaMemory(false) },

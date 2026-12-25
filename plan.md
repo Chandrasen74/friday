@@ -38,12 +38,13 @@ Ideas compared against the feature set described in `easy-developer1/jarvis-phon
 - Migration: a plain-text `api_key` from older versions is encrypted on first load and the plain copy is removed; undecryptable ciphertext is cleared instead of crashing; if the keystore fails, the key falls back to the excluded legacy prefs entry and migration retries next load.
 - Unit tests cover encrypted save/load, legacy migration, bad ciphertext, and encryption-failure fallback.
 
-## 5. Wake word and hands-free mode ("Hey FRIDAY")
+## 5. Wake word and hands-free mode ("Hey FRIDAY") (implemented, first step)
 
-- Foreground service with visible notification and mic indicator while listening.
-- Practical first step: continuous `SpeechRecognizer` restart loop (battery-heavy; document "Unrestricted battery" guidance).
-- Longer-term: dedicated on-device wake-word engine (e.g. Porcupine/custom TFLite) for lower power and reliability.
-- Requires careful permission/onboarding UX (microphone, notifications, battery optimization).
+- `wake.WakeWordService` is a foreground service (`specialUse`, subtype `wake_word_listening`) with an ongoing low-importance notification, a Stop action, and the system microphone indicator while listening. It runs a continuous `SpeechRecognizer` restart loop and matches transcripts with `WakePhraseMatcher` ("hey friday", case and punctuation insensitive).
+- On a match the service opens `MainActivity` with `WakeWordService.EXTRA_WAKE_WORD`; the activity hands the request to `FridayApp`, which starts the existing speech input. On/off persists in `friday_wake_prefs` and is controlled from the first-launch setup screen and Settings > Voice & speech.
+- First startup: `StartupSetupScreen` (shown once before chat, tracked in `friday_setup_prefs`) explains and requests microphone (`RECORD_AUDIO`, new manifest permission) and notification (`POST_NOTIFICATIONS`, Android 13+) permissions, opens battery optimization settings with "Unrestricted battery" guidance, and offers the wake word switch. Every step is optional; Continue always works.
+- Known limits (documented for the user): continuous recognition is battery-heavy and depends on the device speech recognizer; TTS playback can be picked up by the microphone, so use headphones or turn off Speak replies for reliable wake detection. A dedicated low-power wake-word engine (e.g. Porcupine/custom TFLite) remains the longer-term follow-up.
+- Unit tests cover the phrase matcher and policy helpers; service/recognizer behavior and permission flows are verified on the emulator.
 
 ## 6. Dedicated voice mode UI
 
