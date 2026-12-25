@@ -54,7 +54,12 @@ class WakeWordService : Service() {
                     listening = false
                     stopSelf()
                 }
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> scheduleRestart(BUSY_RESTART_DELAY_MS)
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    consecutiveErrors++
+                    val delay = WakeWordPolicy.retryDelayMs(consecutiveErrors)
+                    Log.i("FRIDAY", "WAKE: retry in ${delay}ms after BUSY")
+                    scheduleRestart(delay)
+                }
                 else -> {
                     consecutiveErrors++
                     val delay = WakeWordPolicy.retryDelayMs(consecutiveErrors)
@@ -79,6 +84,7 @@ class WakeWordService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (listening) return START_NOT_STICKY
         startForeground(NOTIFICATION_ID, buildNotification())
         listening = true
         startRecognition()
@@ -189,7 +195,6 @@ class WakeWordService : Service() {
         const val NOTIFICATION_CHANNEL_ID = "friday_wake"
         const val NOTIFICATION_ID = 2101
         private const val RESTART_DELAY_MS = 900L
-        private const val BUSY_RESTART_DELAY_MS = 1800L
         private const val WAKE_RESTART_DELAY_MS = 1500L
     }
 }

@@ -1069,7 +1069,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _uiState.update { it.copy(ttsMessage = null) }
-        setSpeakingMessage(null)
+        _uiState.update { it.copy(speakingMessageId = null) }
         tts.speak("Hello. I am F.R.I.D.A.Y. This is how my voice sounds.")
         Log.i("FRIDAY", "TTS: preview voice requested")
     }
@@ -1102,6 +1102,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         Log.i("FRIDAY", "TTS: speak message ${text.length} chars")
+        if (tts.isUnavailable()) return
         setSpeakingMessage(messageId)
         tts.speak(text)
     }
@@ -1650,6 +1651,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         persistChats()
         pushDiagnostics()
         if (_uiState.value.speakReplies) {
+            if (tts.isUnavailable()) return
             setSpeakingMessage(session.messages.first().id)
             tts.speak("New session started. How can I help?")
         }
@@ -2178,8 +2180,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 clearLastGenerationErrorForSession(sessionId)
                 if (_uiState.value.speakReplies && _uiState.value.activeSessionId == sessionId) {
-                    _uiState.value.activeSession?.messages?.firstOrNull()?.id?.let { setSpeakingMessage(it) }
-                    tts.speak("Chat cleared. How can I help?")
+                    if (!tts.isUnavailable()) {
+                        _uiState.value.activeSession?.messages?.firstOrNull()?.id?.let { setSpeakingMessage(it) }
+                        tts.speak("Chat cleared. How can I help?")
+                    }
                 }
             } else {
                 updateLastPersistenceError {
@@ -3013,6 +3017,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (!_uiState.value.speakReplies) return
         val clean = text.trim()
         if (clean.isBlank() || clean.startsWith("(stopped") || clean.startsWith("(empty")) return
+        if (tts.isUnavailable()) return
         setSpeakingMessage(messageId)
         tts.speak(clean)
     }
