@@ -76,6 +76,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -717,7 +718,8 @@ fun FridayApp(
                     AgentReadinessRow(
                         label = "Agent switch",
                         value = if (agentReadiness.agentEnabled) "On" else "Off",
-                        ready = agentReadiness.agentEnabled
+                        ready = agentReadiness.agentEnabled,
+                        icon = Icons.Default.SmartToy
                     )
                     AgentReadinessRow(
                         label = "Model / provider",
@@ -763,17 +765,35 @@ fun FridayApp(
  * which setup step is still missing.
  */
 @Composable
-private fun AgentReadinessRow(label: String, value: String, ready: Boolean) {
+private fun AgentReadinessRow(
+    label: String,
+    value: String,
+    ready: Boolean,
+    icon: ImageVector? = null
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = TextPrimary
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary
+            )
+        }
         Text(
             text = value,
             style = MaterialTheme.typography.labelSmall,
@@ -3309,6 +3329,16 @@ private fun ComposerContextBar(
                 },
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Icon(
+                imageVector = Icons.Default.SmartToy,
+                contentDescription = null,
+                tint = if (state.agentModeEnabled)
+                    StarkCyanPrimary.copy(alpha = if (agentChipEnabled) 1f else 0.5f)
+                else
+                    TextSecondary.copy(alpha = if (agentChipEnabled) 1f else 0.5f),
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(6.dp))
             Text(
                 text = if (state.agentModeEnabled) "Agent on" else "Agent off",
                 style = MaterialTheme.typography.labelMedium,
