@@ -14,18 +14,18 @@
 
 **Repository:** https://github.com/Chandrasen74/friday  
 **Discussions:** [github.com/Chandrasen74/friday/discussions](https://github.com/Chandrasen74/friday/discussions) for questions, ideas, show and tell, and general chat.  
-**Current source version:** v0.16.1 (versionCode 50, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
-**Latest published release:** v0.16.1 (no APK asset attached yet)
+**Current source version:** v0.16.2 (versionCode 51, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
+**Latest published release:** v0.16.2 (no APK asset attached yet)
 
 ## Download
 
 <p align="left">
-  <a href="https://github.com/Chandrasen74/friday/releases/tag/v0.16.1"><img src="https://img.shields.io/badge/release-v0.16.1-181717?logo=github&logoColor=white" alt="v0.16.1 release" /></a>
+  <a href="https://github.com/Chandrasen74/friday/releases/tag/v0.16.2"><img src="https://img.shields.io/badge/release-v0.16.2-181717?logo=github&logoColor=white" alt="v0.16.2 release" /></a>
   <a href="https://github.com/Chandrasen74/friday/releases/download/v0.12.2/app-release.apk"><img src="https://img.shields.io/badge/download-v0.12.2%20APK%20(~57%20MB)-3DDC84?logo=android&logoColor=white" alt="Download v0.12.2 APK" /></a>
   <a href="https://github.com/Chandrasen74/friday/releases"><img src="https://img.shields.io/badge/all%20releases-GitHub-181717?logo=github&logoColor=white" alt="All releases" /></a>
 </p>
 
-The v0.16.1 release does not include an APK asset. The last published APK is v0.12.2 (~57 MB, model-less; .litertlm files are excluded from git). For local inference, place .litertlm model files in app/src/main/assets/models/ (see docs/MODELS.md) or build locally with models present for a full APK.
+The v0.16.2 release does not include an APK asset. The last published APK is v0.12.2 (~57 MB, model-less; .litertlm files are excluded from git). For local inference, place .litertlm model files in app/src/main/assets/models/ (see docs/MODELS.md) or build locally with models present for a full APK.
 
 ## Description
 
