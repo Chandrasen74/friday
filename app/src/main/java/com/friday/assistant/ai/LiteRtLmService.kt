@@ -27,6 +27,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -424,6 +425,7 @@ class LiteRtLmService(private val appContext: Context) {
 
         private const val BUNDLED_ASSET_DIR = "models"
         private const val COPY_PROGRESS_INTERVAL_BYTES = 4L * 1024L * 1024L
+        private const val DEFAULT_BUFFER_SIZE = 8192
         private const val FREE_SPACE_MARGIN_BYTES = 64L * 1024L * 1024L
         private val bundledCopyMutex = Mutex()
 
@@ -618,7 +620,6 @@ class LiteRtLmService(private val appContext: Context) {
                 if (assets.isEmpty()) return
                 val outDir = File(context.filesDir, "models").apply { mkdirs() }
 
-                data class PendingAsset(val name: String, val expectedBytes: Long?)
                 val pending = assets.mapNotNull { name ->
                     currentCoroutineContext().ensureActive()
                     val expected = bundledAssetLength(context, name)
@@ -629,84 +630,106 @@ class LiteRtLmService(private val appContext: Context) {
                         cleanupStaleBundledTmp(outDir, name)
                         null
                     } else {
-                        PendingAsset(name, expected)
+                        name to expected
                     }
                 }
                 if (pending.isEmpty()) return
 
                 ensureBundledStorageReady(
                     outDir = outDir,
-                    pendingExpected = pending.map { it.name to it.expectedBytes },
+                    pendingExpected = pending,
                     availableBytes = { path -> availableBytesFor(path) }
                 )
 
-                val overallTotal = overallCopyTotal(pending.map { it.expectedBytes })
-                var completedBytes = 0L
+                Log.i("FRIDAY", "MODEL: copying ${pending.size} bundled model(s) into $outDir")
+                copyPendingBundledAssets(
+                    outDir = outDir,
+                    pending = pending,
+                    openSource = { context.assets.open("$BUNDLED_ASSET_DIR/$it") },
+                    onProgress = onProgress ?: {}
+                )
+            }
+        }
 
-                pending.forEachIndexed { index, asset ->
-                    currentCoroutineContext().ensureActive()
-                    val bundledName = asset.name
-                    val expectedBytes = asset.expectedBytes
-                    val outFile = prepareBundledTargetForCopy(outDir, bundledName, expectedBytes)
-                    val tmp = staleBundledTmpFile(outDir, bundledName)
-                    fun report(copied: Long, total: Long?) {
-                        safeReportProgress(
-                            onProgress,
-                            BundledCopyProgress(
-                                fileName = bundledName,
-                                fileIndex = index + 1,
-                                fileCount = pending.size,
-                                bytesCopied = copied,
-                                bytesTotal = total,
-                                overallBytesCopied = overallCopiedBytes(completedBytes, copied),
-                                overallBytesTotal = overallTotal
-                            )
+        /**
+         * Copies every pending bundled asset into [outDir], reporting progress per
+         * file and overall. Extracted from [ensureBundledModels] so it can be unit
+         * tested without Android assets: [openSource] supplies the input stream per
+         * asset name instead of reading from [Context.assets].
+         *
+         * Per asset: report start (0 bytes), report at each copy interval, report
+         * final bytes, stage to a `.tmp` file then move into place. On
+         * [CancellationException] or any other failure the staging `.tmp` file is
+         * deleted before rethrowing/wrapping.
+         */
+        internal fun copyPendingBundledAssets(
+            outDir: File,
+            pending: List<Pair<String, Long?>>,
+            openSource: (String) -> InputStream,
+            onProgress: (BundledCopyProgress) -> Unit = {},
+            shouldReport: (Long, Long) -> Boolean = { copied, lastReported ->
+                copied - lastReported >= COPY_PROGRESS_INTERVAL_BYTES
+            }
+        ) {
+            val overallTotal = overallCopyTotal(pending.map { it.second })
+            var completedBytes = 0L
+            pending.forEachIndexed { index, (assetName, expectedBytes) ->
+                val outFile = prepareBundledTargetForCopy(outDir, assetName, expectedBytes)
+                val tmp = staleBundledTmpFile(outDir, assetName)
+                fun report(copied: Long, total: Long?) {
+                    safeReportProgress(
+                        onProgress,
+                        BundledCopyProgress(
+                            fileName = assetName,
+                            fileIndex = index + 1,
+                            fileCount = pending.size,
+                            bytesCopied = copied,
+                            bytesTotal = total,
+                            overallBytesCopied = overallCopiedBytes(completedBytes, copied),
+                            overallBytesTotal = overallTotal
                         )
-                    }
-                    Log.i("FRIDAY", "MODEL: copying bundled $bundledName (${index + 1}/${pending.size})")
-                    report(0L, expectedBytes)
-                    try {
-                        var copied = 0L
-                        context.assets.open("$BUNDLED_ASSET_DIR/$bundledName").use { input ->
-                            FileOutputStream(tmp).use { output ->
-                                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                                var lastReported = 0L
-                                while (true) {
-                                    currentCoroutineContext().ensureActive()
-                                    val read = input.read(buffer)
-                                    if (read <= 0) break
-                                    output.write(buffer, 0, read)
-                                    copied += read.toLong()
-                                    if (shouldReportCopyProgress(copied, lastReported, read, buffer.size)) {
-                                        lastReported = copied
-                                        report(copied, expectedBytes)
-                                    }
+                    )
+                }
+                report(0L, expectedBytes)
+                try {
+                    var copied = 0L
+                    openSource(assetName).use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            var lastReported = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                copied += read.toLong()
+                                if (shouldReport(copied, lastReported)) {
+                                    lastReported = copied
+                                    report(copied, expectedBytes)
                                 }
-                                output.flush()
-                                runCatching { output.fd.sync() }
-                                report(copied, expectedBytes ?: copied)
                             }
+                            output.flush()
+                            runCatching { output.fd.sync() }
+                            report(copied, expectedBytes ?: copied)
                         }
-                        if (expectedBytes != null && tmp.length() != expectedBytes) {
-                            throw BundledModelPreparationException(
-                                "Bundled model copy incomplete for $bundledName: expected $expectedBytes bytes but copied ${tmp.length()} bytes"
-                            )
-                        }
-                        moveBundledFile(tmp, outFile)
-                        completedBytes += outFile.length().coerceAtLeast(0L)
-                        Log.i("FRIDAY", "MODEL: bundled ready $bundledName")
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        runCatching { tmp.delete() }
-                        throw e
-                    } catch (e: BundledModelPreparationException) {
-                        runCatching { tmp.delete() }
-                        throw e
-                    } catch (e: Exception) {
-                        runCatching { tmp.delete() }
+                    }
+                    if (expectedBytes != null && tmp.length() != expectedBytes) {
                         throw BundledModelPreparationException(
-                            "Failed to prepare bundled model $bundledName (${safeFailureType(e)})."
+                            "Bundled model copy incomplete for $assetName: expected $expectedBytes bytes but copied ${tmp.length()} bytes"
                         )
                     }
+                    moveBundledFile(tmp, outFile)
+                    completedBytes += outFile.length().coerceAtLeast(0L)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    runCatching { tmp.delete() }
+                    throw e
+                } catch (e: BundledModelPreparationException) {
+                    runCatching { tmp.delete() }
+                    throw e
+                } catch (e: Exception) {
+                    runCatching { tmp.delete() }
+                    throw BundledModelPreparationException(
+                        "Failed to prepare bundled model $assetName (${safeFailureType(e)})."
+                    )
                 }
             }
         }

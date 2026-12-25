@@ -632,6 +632,7 @@ private fun SettingsMainPage(
             item {
                 TtsControlsCard(
                     preferences = state.ttsPreferences,
+                    ttsMessage = state.ttsMessage,
                     onSpeechRateChange = onTtsSpeechRateChange,
                     onPitchChange = onTtsPitchChange,
                     onLanguageChange = onTtsLanguageChange,
@@ -820,6 +821,7 @@ private fun SettingsChevronRow(
 @Composable
 private fun TtsControlsCard(
     preferences: TtsPreferences,
+    ttsMessage: String? = null,
     onSpeechRateChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
     onLanguageChange: (String) -> Unit,
@@ -850,6 +852,14 @@ private fun TtsControlsCard(
                     primary = false,
                     enabled = true,
                     onClick = onPreviewVoice
+                )
+            }
+            ttsMessage?.let { message ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TelemetryAmber
                 )
             }
             Spacer(Modifier.height(2.dp))

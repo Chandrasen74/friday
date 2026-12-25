@@ -173,6 +173,7 @@ data class ChatUiState(
     val speakReplies: Boolean = false,
     val ttsPreferences: TtsPreferences = TtsPreferences(),
     val speakingMessageId: String? = null,
+    val ttsMessage: String? = null,
     val diagnostics: DiagnosticsInfo = DiagnosticsInfo(),
     val bundledCopyProgress: LiteRtLmService.BundledCopyProgress? = null,
     val sessionSearchQuery: String = "",
@@ -1026,9 +1027,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Speaks a short sample so the user can hear the current voice settings. */
     fun previewTtsVoice() {
+        if (tts.isUnavailable()) {
+            _uiState.update { it.copy(ttsMessage = "Text-to-speech is not available on this device.") }
+            Log.w("FRIDAY", "TTS: preview unavailable on this device")
+            return
+        }
+        if (!tts.isReady()) {
+            _uiState.update { it.copy(ttsMessage = "Text-to-speech is still starting. Try again in a moment.") }
+            Log.w("FRIDAY", "TTS: preview not ready yet")
+            return
+        }
+        _uiState.update { it.copy(ttsMessage = null) }
         setSpeakingMessage(null)
         tts.speak("Hello. I am F.R.I.D.A.Y. This is how my voice sounds.")
         Log.i("FRIDAY", "TTS: preview voice requested")
+    }
+
+    fun clearTtsMessage() {
+        _uiState.update { it.copy(ttsMessage = null) }
     }
 
     private fun updateTtsPreferences(transform: (TtsPreferences) -> TtsPreferences) {
