@@ -1,6 +1,9 @@
 ﻿package com.friday.assistant.ui
 
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -66,6 +69,9 @@ import com.friday.assistant.data.MemoryStore
 import com.friday.assistant.data.ModelStatus
 import com.friday.assistant.data.PersonaConfig
 import com.friday.assistant.data.shouldBlockLocalSend
+import com.friday.assistant.intents.QuickIntent
+import com.friday.assistant.intents.QuickIntentParser
+import com.friday.assistant.intents.QuickIntentReplies
 import com.friday.assistant.speech.TtsPreferences
 import com.friday.assistant.speech.TtsPreferencesStore
 import com.friday.assistant.speech.TtsService
@@ -86,6 +92,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.time.ZonedDateTime
 import java.util.concurrent.atomic.AtomicLong
 
 private const val HTTPS_ENDPOINT_REQUIRED_MESSAGE =
@@ -97,6 +104,7 @@ private const val LOCAL_MODEL_UNLOADING_SEND_MESSAGE =
     "Local model is unloading. Wait for it to finish before sending."
 private const val LOCAL_MODEL_UNLOAD_FAILED_MESSAGE =
     "Could not unload the local model. Stop any active generation and try again."
+private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
 
 // A stuck confirmation dialog must never hang an agent run forever: after
 // this long the pending request times out (the step fails with the gate's
@@ -2247,6 +2255,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         pendingBrowserGoal = null
         val prompt = _uiState.value.input.trim()
         if (prompt.isBlank() || _uiState.value.isGenerating || _uiState.value.isMemoryBusy) return
+        // Deterministic quick intents run before any model or local-engine
+        // work: they need no API key, no loaded model, and no network.
+        // Agent/browser requests, agent mode, and edit-resends take their own
+        // paths. Everything else falls through to the model.
+        val quickIntent = quickIntentFor(prompt, _uiState.value)
+        if (quickIntent != null) {
+            sendQuickIntent(prompt, quickIntent)
+            return
+        }
         // Never generate from a local engine while a load is pending: the
         // load closes the previous engine, so a send here could race it.
         // Reject the send, keep the draft intact for a retry, and say why.
@@ -2337,6 +2354,128 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         startGeneration(sessionId, prompt, history, assistantId)
         persistChats() // save user message/placeholder immediately
+    }
+
+    /**
+     * Returns the deterministic quick intent for [prompt], or null when the
+     * message must go to the normal model/agent/browser path. Agent mode,
+     * `/agent`, `/browser`, and editing an existing message always win so a
+     * quick intent can never hijack an agent goal or an edit-resend.
+     */
+    private fun quickIntentFor(prompt: String, state: ChatUiState): QuickIntent? {
+        if (state.agentModeEnabled) return null
+        if (state.editingMessageId != null) return null
+        if (prompt.startsWith("/browser ")) return null
+        if (AgentCommand.isCommand(prompt)) return null
+        return QuickIntentParser.parse(prompt)
+    }
+
+    private data class QuickIntentResult(
+        val text: String,
+        val error: Boolean = false,
+        val memoryToSave: String? = null
+    )
+
+    /**
+     * Appends a user message and a deterministic assistant reply without
+     * touching the model/API path. Side-effect intents launch an external
+     * screen and fall back to an error reply when nothing can handle it;
+     * memory commands write to the manual memory store and are refused in
+     * incognito chats.
+     */
+    private fun sendQuickIntent(prompt: String, intent: QuickIntent) {
+        var stateNow = _uiState.value
+        var session = stateNow.activeSession
+        if (session == null) {
+            val created = ChatSession(
+                title = "New session",
+                messages = listOf(ChatMessage(role = ChatRole.ASSISTANT, content = "New session started. How can I help?"))
+            )
+            _uiState.update { state -> state.copy(sessions = listOf(created) + state.sessions, activeSessionId = created.id) }
+            stateNow = _uiState.value
+            session = stateNow.activeSession ?: return
+        }
+        val sessionId = session.id
+        val assistantId = java.util.UUID.randomUUID().toString()
+        val result = runQuickIntent(intent, session.incognito)
+        val userMsg = ChatMessage(role = ChatRole.USER, content = prompt)
+        val assistantMsg = ChatMessage(
+            id = assistantId,
+            role = ChatRole.ASSISTANT,
+            content = result.text,
+            isError = result.error
+        )
+        if (result.memoryToSave != null) {
+            addMemory(result.memoryToSave)
+        }
+        _uiState.update { state ->
+            state.copy(
+                input = "",
+                editingMessageId = null,
+                sessions = state.sessions.map { s ->
+                    if (s.id == sessionId) {
+                        val title = if (s.messages.count { it.role == ChatRole.USER } == 0)
+                            prompt.take(32).ifBlank { s.title } else s.title
+                        s.copy(
+                            title = title,
+                            messages = s.messages + userMsg + assistantMsg,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    } else s
+                }
+            )
+        }
+        Log.i("FRIDAY", "QUICK: handled ${intent::class.simpleName} session=$sessionId")
+        maybeSpeakReply(result.text, assistantId)
+        persistChats()
+    }
+
+    private fun runQuickIntent(intent: QuickIntent, incognito: Boolean): QuickIntentResult {
+        val now = ZonedDateTime.now()
+        return when (intent) {
+            QuickIntent.TimeNow -> QuickIntentResult(QuickIntentReplies.time(now))
+            QuickIntent.DateToday -> QuickIntentResult(QuickIntentReplies.date(now))
+            is QuickIntent.Calculate -> QuickIntentResult(QuickIntentReplies.math(intent.expression, intent.value))
+            is QuickIntent.Remember -> {
+                if (incognito) {
+                    QuickIntentResult(QuickIntentReplies.MEMORY_DISABLED_IN_INCOGNITO)
+                } else {
+                    QuickIntentResult(
+                        text = QuickIntentReplies.memorySaved(intent.content),
+                        memoryToSave = intent.content
+                    )
+                }
+            }
+            QuickIntent.OpenSettings,
+            QuickIntent.OpenYouTube,
+            is QuickIntent.OpenUrl,
+            is QuickIntent.WebSearch -> {
+                if (launchQuickIntent(intent)) {
+                    QuickIntentResult(QuickIntentReplies.opening(intent))
+                } else {
+                    QuickIntentResult(QuickIntentReplies.openFailed(intent), error = true)
+                }
+            }
+        }
+    }
+
+    private fun launchQuickIntent(intent: QuickIntent): Boolean {
+        val application = getApplication<Application>()
+        val launch: Intent = when (intent) {
+            QuickIntent.OpenSettings -> Intent(Settings.ACTION_SETTINGS)
+            QuickIntent.OpenYouTube ->
+                application.packageManager.getLaunchIntentForPackage(YOUTUBE_PACKAGE) ?: return false
+            is QuickIntent.OpenUrl -> Intent(Intent.ACTION_VIEW, Uri.parse(intent.url))
+            is QuickIntent.WebSearch -> Intent(Intent.ACTION_VIEW, Uri.parse(QuickIntentReplies.searchUrl(intent.query)))
+            else -> return false
+        }
+        return runCatching {
+            application.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrElse { failure ->
+            Log.w("FRIDAY", "QUICK: launch failed (${failure.javaClass.simpleName})")
+            false
+        }
     }
 
     private fun isValidEndpointUrl(url: String): Boolean =

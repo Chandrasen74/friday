@@ -25,11 +25,12 @@ Ideas compared against the feature set described in `easy-developer1/jarvis-phon
 - Per-message speaker play/stop behavior is unchanged and uses the same settings.
 - Verified on the `friday-test-api34` emulator: slider and language taps update the labels, save to `friday_tts_prefs`, apply to the engine (`TTS: prefs updated`), Preview voice speaks, and values persist across a cold restart (`TTS: ready`).
 
-## 3. Quick intents and deterministic shortcuts
+## 3. Quick intents and deterministic shortcuts (implemented)
 
-- Handle common commands locally for speed and offline reliability: current time/date, open Settings/YouTube/URL, web search, simple math.
-- Natural memory commands (e.g. "remember that...") that write to existing memory store without needing the LLM.
-- Route: try deterministic intent parser first; fall back to model for everything else.
+- `com.friday.assistant.intents.QuickIntentParser` handles common commands locally with no model or API key: current time/date, open Settings, open YouTube, open a URL (http/https or a bare domain upgraded to https), web search (Google query URL), and simple math (`+ - * / % ^`, parentheses, `N% of M`, safe recursive-descent evaluator with no scripting engine and bounded length/exponents).
+- Natural memory commands ("remember that ...", "remember: ...", "remember this: ...") write to the existing manual memory store as approved items without needing the LLM; they are refused in incognito chats, and content is capped at 1000 chars like manual memories.
+- Route: quick intents run before any model/local-engine work on normal chat sends only; `/agent`, `/browser`, agent mode, and edit-resends always take their own paths. Everything else falls back to the model. The send/prompt API-key gate in `ChatScreen` is bypassed for quick intents because they need no key.
+- Opening Settings/YouTube/a URL/web search shows a clear error reply when nothing can handle the intent (for example YouTube is not installed). Unit tests cover the parser, math evaluator, and reply formatting; launching and ViewModel routing are checked on the emulator.
 
 ## 4. Encrypted API key storage
 
