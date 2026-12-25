@@ -32,10 +32,11 @@ Ideas compared against the feature set described in `easy-developer1/jarvis-phon
 - Route: quick intents run before any model/local-engine work on normal chat sends only; `/agent`, `/browser`, agent mode, and edit-resends always take their own paths. Everything else falls back to the model. The send/prompt API-key gate in `ChatScreen` is bypassed for quick intents because they need no key.
 - Opening Settings/YouTube/a URL/web search shows a clear error reply when nothing can handle the intent (for example YouTube is not installed). Unit tests cover the parser, math evaluator, and reply formatting; launching and ViewModel routing are checked on the emulator.
 
-## 4. Encrypted API key storage
+## 4. Encrypted API key storage (implemented)
 
-- Move Remote API key/secret config from plain prefs to `EncryptedSharedPreferences` or Keystore-backed storage.
-- Keep non-secret config (base URL, model) portable as appropriate; document migration.
+- API key is encrypted with an Android Keystore AES-256-GCM key (`KeystoreSecretCodec`); only ciphertext (`api_key_encrypted`) is stored in `friday_api`. Non-secret config (base URL, model, provider, thinking, key origin) stays readable in the same excluded prefs file.
+- Migration: a plain-text `api_key` from older versions is encrypted on first load and the plain copy is removed; undecryptable ciphertext is cleared instead of crashing; if the keystore fails, the key falls back to the excluded legacy prefs entry and migration retries next load.
+- Unit tests cover encrypted save/load, legacy migration, bad ciphertext, and encryption-failure fallback.
 
 ## 5. Wake word and hands-free mode ("Hey FRIDAY")
 

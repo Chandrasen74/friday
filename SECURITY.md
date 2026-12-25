@@ -32,7 +32,7 @@ Please allow reasonable time for a fix before disclosing details publicly.
 
 ## Scope notes
 
-- API keys are stored in private app storage (`friday_api`) and that file is excluded from Android backup and device transfer. A rooted device or a device with an unlocked bootloader should be treated as outside the app security boundary.
+- API keys are encrypted at rest with an Android Keystore AES-256-GCM key, and only ciphertext is stored in the `friday_api` prefs file, which is excluded from Android backup and device transfer. A rooted device or a device with an unlocked bootloader should be treated as outside the app security boundary.
 - Remote API mode sends chat content to the endpoint you configure. Provider-side handling of that content is the provider's responsibility (see [PRIVACY.md](PRIVACY.md)).
 - Bundled model files are data files loaded by the LiteRT-LM runtime. Reports involving malicious `.litertlm` files loaded from a user-supplied path are in scope for the loading path in this app, not for the upstream model publishers.
 

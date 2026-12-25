@@ -98,7 +98,7 @@ class ApiConfigStoreTest {
     @Test
     fun freshInstallLoadsNvidiaDefaultsAndPersistsThem() {
         val prefs = FakeSharedPreferences()
-        val store = ApiConfigStore(prefs)
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
 
         val config = store.loadConfig()
 
@@ -116,7 +116,7 @@ class ApiConfigStoreTest {
             values[ApiConfigStore.KEY_MODEL] = "gpt-4o-mini"
             values[ApiConfigStore.KEY_API_KEY] = "sk-test"
         }
-        val store = ApiConfigStore(prefs)
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
 
         val config = store.loadConfig()
 
@@ -134,7 +134,7 @@ class ApiConfigStoreTest {
             values[ApiConfigStore.KEY_MODEL] = "thinkingmachines/inkling-2-mini"
             values[ApiConfigStore.KEY_PROVIDER_ID] = ApiProviderId.GROQ.name
         }
-        val store = ApiConfigStore(prefs)
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
 
         val config = store.loadConfig()
 
@@ -150,7 +150,7 @@ class ApiConfigStoreTest {
             values[ApiConfigStore.KEY_PROVIDER_ID] = ApiProviderId.NVIDIA.name
             values[ApiConfigStore.KEY_THINKING_ENABLED] = true
         }
-        val store = ApiConfigStore(prefs)
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
 
         val config = store.loadConfig()
 
@@ -161,7 +161,7 @@ class ApiConfigStoreTest {
     @Test
     fun supportedThinkingFlagIsPreservedAcrossReload() {
         val prefs = FakeSharedPreferences()
-        val store = ApiConfigStore(prefs)
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
 
         store.saveConfig(
             com.friday.assistant.data.ApiEndpointConfig(
@@ -176,13 +176,14 @@ class ApiConfigStoreTest {
         val config = store.loadConfig()
         assertTrue(config.thinkingEnabled)
         assertEquals(ApiProviderId.NVIDIA.name, prefs.values[ApiConfigStore.KEY_PROVIDER_ID])
-        assertEquals("nvapi-test", prefs.values[ApiConfigStore.KEY_API_KEY])
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY))
+        assertEquals(FakeSecretCodec().encrypt("nvapi-test"), prefs.values[ApiConfigStore.KEY_API_KEY_ENCRYPTED])
     }
 
     @Test
     fun saveConfigDropsThinkingForUnsupportedModels() {
         val prefs = FakeSharedPreferences()
-        val store = ApiConfigStore(prefs)
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
 
         store.saveConfig(
             com.friday.assistant.data.ApiEndpointConfig(
@@ -200,9 +201,98 @@ class ApiConfigStoreTest {
     }
 
     @Test
+    fun saveConfigEncryptsKeyAndNeverStoresPlaintext() {
+        val prefs = FakeSharedPreferences()
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
+        store.saveConfig(
+            com.friday.assistant.data.ApiEndpointConfig(
+                baseUrl = "https://integrate.api.nvidia.com/v1",
+                apiKey = "nvapi-secret",
+                model = "thinkingmachines/inkling-2-mini",
+                providerId = ApiProviderId.NVIDIA
+            )
+        )
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY))
+        val stored = prefs.values[ApiConfigStore.KEY_API_KEY_ENCRYPTED] as String
+        assertTrue(stored.isNotBlank())
+        assertFalse(stored.contains("nvapi-secret"))
+        assertEquals("nvapi-secret", store.loadConfig().apiKey)
+    }
+
+    @Test
+    fun legacyPlaintextKeyIsMigratedToEncryptedOnLoad() {
+        val prefs = FakeSharedPreferences().apply { values[ApiConfigStore.KEY_API_KEY] = "sk-legacy" }
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
+        assertEquals("sk-legacy", store.loadConfig().apiKey)
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY))
+        assertTrue(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY_ENCRYPTED))
+        assertEquals("sk-legacy", store.loadConfig().apiKey)
+    }
+
+    @Test
+    fun undecryptableStoredKeyIsClearedAndLoadsEmpty() {
+        val prefs = FakeSharedPreferences().apply {
+            values[ApiConfigStore.KEY_API_KEY_ENCRYPTED] = "not-valid-ciphertext"
+        }
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
+        assertEquals("", store.loadConfig().apiKey)
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY_ENCRYPTED))
+    }
+
+    @Test
+    fun undecryptableStoredKeyFallsBackToLegacyPlaintext() {
+        val prefs = FakeSharedPreferences().apply {
+            values[ApiConfigStore.KEY_API_KEY_ENCRYPTED] = "not-valid-ciphertext"
+            values[ApiConfigStore.KEY_API_KEY] = "sk-legacy"
+        }
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
+        assertEquals("sk-legacy", store.loadConfig().apiKey)
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY))
+        assertTrue(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY_ENCRYPTED))
+    }
+
+    @Test
+    fun encryptionFailureFallsBackToLegacyKeyAndRetriesMigration() {
+        val prefs = FakeSharedPreferences()
+        val failing = ApiConfigStore(prefs, FakeSecretCodec(failEncrypt = true))
+        failing.saveConfig(
+            com.friday.assistant.data.ApiEndpointConfig(
+                baseUrl = "https://api.openai.com/v1",
+                apiKey = "sk-fallback",
+                model = "gpt-4o-mini",
+                providerId = ApiProviderId.OPENAI
+            )
+        )
+        assertEquals("sk-fallback", prefs.values[ApiConfigStore.KEY_API_KEY])
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY_ENCRYPTED))
+        val working = ApiConfigStore(prefs, FakeSecretCodec())
+        assertEquals("sk-fallback", working.loadConfig().apiKey)
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY))
+        assertTrue(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY_ENCRYPTED))
+    }
+
+    @Test
+    fun blankKeyRemovesStoredSecret() {
+        val prefs = FakeSharedPreferences()
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
+        store.saveConfig(
+            com.friday.assistant.data.ApiEndpointConfig(
+                baseUrl = "https://api.openai.com/v1",
+                apiKey = "sk-test",
+                model = "gpt-4o-mini",
+                providerId = ApiProviderId.OPENAI
+            )
+        )
+        store.saveConfig(store.loadConfig().copy(apiKey = ""))
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY))
+        assertFalse(prefs.values.containsKey(ApiConfigStore.KEY_API_KEY_ENCRYPTED))
+        assertEquals("", store.loadConfig().apiKey)
+    }
+
+    @Test
     fun unboundKeyIsNotReboundToPresetOnSwitch() {
         val prefs = FakeSharedPreferences()
-        val store = ApiConfigStore(prefs)
+        val store = ApiConfigStore(prefs, FakeSecretCodec())
 
         // Key entered while the endpoint is blank: saved with no bound origin.
         store.saveConfig(
@@ -253,4 +343,12 @@ private object ApiProviderCatalogSupport {
             baseUrl = config.baseUrl,
             model = config.model
         )
+}
+
+private class FakeSecretCodec(private val failEncrypt: Boolean = false) : SecretCodec {
+    override fun encrypt(plainText: String): String? =
+        if (failEncrypt) null else "enc:" + plainText.reversed()
+
+    override fun decrypt(encoded: String): String? =
+        if (encoded.startsWith("enc:")) encoded.removePrefix("enc:").reversed() else null
 }
