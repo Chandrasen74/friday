@@ -24,7 +24,8 @@ import java.net.URL
 
 class ApiInferenceService(private val appContext: Context) {
     private val configStore = ApiConfigStore(
-        appContext.getSharedPreferences("friday_api", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("friday_api", Context.MODE_PRIVATE),
+        KeystoreSecretCodec()
     )
 
     fun loadConfig(): ApiEndpointConfig = configStore.loadConfig()

@@ -14,7 +14,7 @@ The app stores data only in its own private app storage:
 - **App preferences:** `friday_prefs` (inference mode, model path, GPU toggle, speak-replies toggle).
 - **Generation metrics:** `friday_generation_metrics` (local timing and generation statistics shown in the status line).
 - **Bundled models:** `.litertlm` model files copied from the APK into `files/models/` on first launch.
-- **Remote API configuration:** `friday_api` shared preferences (endpoint URL, model name, and API key). See the backup section below.
+- **Remote API configuration:** `friday_api` shared preferences (endpoint URL, model name, and an encrypted API key). See the backup section below.
 
 Local inference (LiteRT-LM) runs entirely on device. Prompts used for local generation do not leave the device.
 
@@ -36,7 +36,7 @@ Remote endpoints are required to use HTTPS. Local inference does not need a netw
 
 ## API key handling
 
-Your API key is stored in the `friday_api` shared preferences file in private app storage. As noted above, that file is excluded from Android cloud backup and device transfer. The key is sent only to the endpoint origin you configured. It is still readable by anyone with access to an unlocked or rooted device, so treat device security accordingly and rotate keys you believe may have been exposed.
+Your API key is encrypted with an AES-256-GCM key held in the Android Keystore, and only the ciphertext is stored in the `friday_api` shared preferences file in private app storage. That file is excluded from Android cloud backup and device transfer, and the keystore key stays on the device. A key saved in plain text by an older version is encrypted on first load and the plain copy is removed. If the device keystore is unavailable, the app falls back to the legacy prefs entry instead of losing the key. The key is sent only to the endpoint origin you configured. A rooted or unlocked device should still be treated as outside the app security boundary, so rotate keys you believe may have been exposed.
 
 ## Speech recognition and text to speech
 
