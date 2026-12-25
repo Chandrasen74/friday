@@ -311,6 +311,7 @@ fun FridayApp(
         confirmSensitiveActions = agentConfirmSensitive
     )
     val showAgentOnboarding = state.bundledCopyProgress == null &&
+        startupSetupDone &&
         AgentOnboardingPolicy.shouldPrompt(onboardingAcknowledged, agentReadiness)
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
