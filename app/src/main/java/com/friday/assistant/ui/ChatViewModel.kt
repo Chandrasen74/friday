@@ -66,6 +66,8 @@ import com.friday.assistant.data.MemoryStore
 import com.friday.assistant.data.ModelStatus
 import com.friday.assistant.data.PersonaConfig
 import com.friday.assistant.data.shouldBlockLocalSend
+import com.friday.assistant.speech.TtsPreferences
+import com.friday.assistant.speech.TtsPreferencesStore
 import com.friday.assistant.speech.TtsService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -169,6 +171,7 @@ data class ChatUiState(
     val memoryBusyMessage: String? = null,
     val isMemoryBusy: Boolean = false,
     val speakReplies: Boolean = false,
+    val ttsPreferences: TtsPreferences = TtsPreferences(),
     val speakingMessageId: String? = null,
     val diagnostics: DiagnosticsInfo = DiagnosticsInfo(),
     val bundledCopyProgress: LiteRtLmService.BundledCopyProgress? = null,
@@ -233,7 +236,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val chatStore = ChatStore(application.applicationContext)
     private val chatTemplateStore = ChatTemplateStore(application.applicationContext)
     private val memoryStore = MemoryStore(application.applicationContext)
-    private val tts = TtsService(application.applicationContext)
+    private val ttsPreferencesStore = TtsPreferencesStore(application.applicationContext)
+    private val initialTtsPreferences = ttsPreferencesStore.load()
+    private val tts = TtsService(application.applicationContext, initialTtsPreferences)
     private val agentSettingsStore = AgentSettingsStore(application.applicationContext)
     private var generationJob: Job? = null
     private val localModelLoadGate = LocalModelLoadGate()
@@ -286,6 +291,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val savedPathPref = appPrefs.getString("model_path", "") ?: ""
         val savedUseGpu = appPrefs.getBoolean("use_gpu", false)
         val savedSpeakReplies = appPrefs.getBoolean("speak_replies", false)
+        val savedTtsPreferences = initialTtsPreferences
         val loadedChat = chatStore.load()
         chatStatePersistencePoint = loadedChat.persistencePoint
         val savedSessions = loadedChat.sessions
@@ -311,6 +317,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             memories = memorySnapshot.memories,
             pendingMemories = memorySnapshot.pending,
             speakReplies = savedSpeakReplies,
+            ttsPreferences = savedTtsPreferences,
             chatTemplates = ChatTemplateDefaults.builtIns + customTemplates,
             agentModeEnabled = agentSettingsStore.isEnabled()
         )
@@ -330,6 +337,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             var copyComplete = false
             var discovered = ""
             var copyErrorMessage: String? = null
+            var copyStatusMessage: String = LiteRtLmService.BUNDLED_PREPARATION_FAILURE_MESSAGE
             try {
                 discovered = LiteRtLmService.discoverDefaultModelPath(appContext) { progress ->
                     if (!copyComplete && localModelLoadGate.isCurrent(startupRequestId)) {
@@ -344,8 +352,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                copyErrorMessage = "Failed to prepare bundled models"
-                Log.e("FRIDAY", "MODEL: bundled copy failed for startup: ${e.javaClass.simpleName}")
+                // Only safe, pre-built BundledModelPreparationException messages
+                // reach the UI; arbitrary exception text falls back to generic.
+                copyErrorMessage = LiteRtLmService.bundledCopyErrorMessage(e)
+                copyStatusMessage = LiteRtLmService.bundledCopyStatusMessage(e)
+                Log.e("FRIDAY", "MODEL: bundled copy failed for startup: ${LiteRtLmService.safeFailureType(e)}")
             } finally {
                 copyComplete = true
                 // Always clear the startup-owned progress flag so the
@@ -366,7 +377,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         modelStatus = ModelStatus(
-                            statusText = "Failed to prepare bundled models",
+                            statusText = copyStatusMessage,
                             lastError = copyErrorMessage
                         )
                     )
@@ -999,6 +1010,38 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             setSpeakingMessage(null)
         }
         Log.i("FRIDAY", "TTS: speakReplies=$value")
+    }
+
+    fun onTtsSpeechRateChange(value: Float) {
+        updateTtsPreferences { it.copy(speechRate = TtsPreferences.snapSpeechRate(value)) }
+    }
+
+    fun onTtsPitchChange(value: Float) {
+        updateTtsPreferences { it.copy(pitch = TtsPreferences.snapPitch(value)) }
+    }
+
+    fun onTtsLanguageChange(languageTag: String) {
+        updateTtsPreferences { it.copy(languageTag = languageTag) }
+    }
+
+    /** Speaks a short sample so the user can hear the current voice settings. */
+    fun previewTtsVoice() {
+        setSpeakingMessage(null)
+        tts.speak("Hello. I am F.R.I.D.A.Y. This is how my voice sounds.")
+        Log.i("FRIDAY", "TTS: preview voice requested")
+    }
+
+    private fun updateTtsPreferences(transform: (TtsPreferences) -> TtsPreferences) {
+        val current = _uiState.value.ttsPreferences
+        val updated = transform(current).sanitized()
+        if (updated == current) return
+        _uiState.update { it.copy(ttsPreferences = updated) }
+        ttsPreferencesStore.save(updated)
+        tts.applyPreferences(updated)
+        Log.i(
+            "FRIDAY",
+            "TTS: rate=${updated.speechRate} pitch=${updated.pitch} language=${updated.languageTag.ifBlank { "device-default" }}"
+        )
     }
 
     fun speakMessage(messageId: String) {

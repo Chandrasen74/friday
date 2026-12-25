@@ -26,7 +26,22 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Failure while preparing bundled model assets for first launch. Messages are
+ * built from safe values only (sizes, asset names, exception type names) so
+ * they can be surfaced to the UI without exposing raw exception internals.
+ */
+internal open class BundledModelPreparationException(message: String) : IOException(message)
+
+/**
+ * Insufficient free space to prepare bundled models. A distinct subtype so the
+ * UI can show the short storage status without matching message text.
+ */
+internal class BundledStoragePreparationException(message: String) :
+    BundledModelPreparationException(message)
 
 /**
  * Serializes local-load intent claims, invalidations, and the currency
@@ -368,7 +383,9 @@ class LiteRtLmService(private val appContext: Context) {
         val fileIndex: Int,
         val fileCount: Int,
         val bytesCopied: Long,
-        val bytesTotal: Long?
+        val bytesTotal: Long?,
+        val overallBytesCopied: Long = 0L,
+        val overallBytesTotal: Long? = null
     )
 
     companion object {
@@ -380,6 +397,24 @@ class LiteRtLmService(private val appContext: Context) {
 
         internal fun safeFailureType(throwable: Throwable): String =
             throwable.javaClass.simpleName.ifBlank { throwable.javaClass.name }
+
+        internal const val BUNDLED_PREPARATION_FAILURE_MESSAGE = "Failed to prepare bundled models"
+        internal const val BUNDLED_STORAGE_FAILURE_MESSAGE = "Not enough storage for bundled models"
+
+        internal fun bundledCopyErrorMessage(throwable: Throwable): String {
+            if (throwable is BundledModelPreparationException) {
+                val message = throwable.message
+                if (!message.isNullOrBlank()) return message
+            }
+            return BUNDLED_PREPARATION_FAILURE_MESSAGE
+        }
+
+        internal fun bundledCopyStatusMessage(throwable: Throwable): String =
+            if (throwable is BundledStoragePreparationException) {
+                BUNDLED_STORAGE_FAILURE_MESSAGE
+            } else {
+                BUNDLED_PREPARATION_FAILURE_MESSAGE
+            }
 
         internal fun isCurrentLoadIntent(currentIntent: Long, requestIntent: Long): Boolean =
             requestIntent != 0L && currentIntent == requestIntent
@@ -437,6 +472,33 @@ class LiteRtLmService(private val appContext: Context) {
             return fraction.coerceIn(0.0, 1.0).toFloat()
         }
 
+        internal fun overallCopyTotal(pendingExpectedBytes: List<Long?>): Long? {
+            if (pendingExpectedBytes.isEmpty()) return null
+            var total = 0L
+            for (expected in pendingExpectedBytes) {
+                if (expected == null || expected < 0L) return null
+                total += expected
+            }
+            return total
+        }
+
+        internal fun overallCopiedBytes(completedBytes: Long, currentFileBytesCopied: Long): Long =
+            completedBytes.coerceAtLeast(0L) + currentFileBytesCopied.coerceAtLeast(0L)
+
+        internal fun bundledStorageRequiredBytes(
+            pendingExpectedBytes: List<Long?>,
+            marginBytes: Long = FREE_SPACE_MARGIN_BYTES
+        ): Long {
+            if (pendingExpectedBytes.isEmpty()) return 0L
+            var knownRequired = 0L
+            for (expected in pendingExpectedBytes) {
+                if (expected != null && expected > 0L) knownRequired += expected
+            }
+            // Unknown asset sizes still require the safety margin so a copy
+            // never starts on a nearly full device.
+            return knownRequired + marginBytes.coerceAtLeast(0L)
+        }
+
         internal fun formatCopiedBytes(bytesCopied: Long, bytesTotal: Long?): String {
             val copiedMb = bytesCopied.toDouble() / (1024.0 * 1024.0)
             val total = bytesTotal
@@ -461,8 +523,14 @@ class LiteRtLmService(private val appContext: Context) {
         }
 
         private fun availableBytesFor(path: File): Long {
-            val stat = android.os.StatFs(path.absolutePath)
-            return stat.availableBytes
+            val statBytes = runCatching { android.os.StatFs(path.absolutePath).availableBytes }.getOrNull()
+            if (statBytes != null && statBytes >= 0L) return statBytes
+            // Fall back to the JVM file API when StatFs fails. Only a null
+            // reading (the fallback itself failed) means unknown space and
+            // skips the pre-check; a real 0 (full disk) is returned as 0 so
+            // the storage pre-check still runs.
+            val usable = runCatching { path.usableSpace }.getOrNull()
+            return usable ?: Long.MAX_VALUE
         }
 
         private fun moveBundledFile(tmp: File, outFile: File) {
@@ -483,6 +551,61 @@ class LiteRtLmService(private val appContext: Context) {
             if (tmp.exists()) tmp.delete()
         }
 
+        internal fun staleBundledTmpFile(outDir: File, assetName: String): File =
+            File(outDir, "$assetName.tmp")
+
+        internal fun cleanupStaleBundledTmp(outDir: File, assetName: String) {
+            val tmp = staleBundledTmpFile(outDir, assetName)
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
+
+        /**
+         * Prepares a pending bundled asset target for a fresh copy: removes any
+         * stale `.tmp` staging file and deletes an incomplete or size-mismatched
+         * target so a killed/interrupted copy always restarts cleanly. A
+         * complete target is left untouched.
+         */
+        internal fun prepareBundledTargetForCopy(outDir: File, assetName: String, expectedBytes: Long?): File {
+            cleanupStaleBundledTmp(outDir, assetName)
+            val outFile = File(outDir, assetName)
+            if (outFile.exists() && needsBundledCopy(outFile, expectedBytes)) {
+                runCatching { outFile.delete() }
+                if (outFile.exists()) {
+                    throw BundledModelPreparationException("Failed to clear incomplete bundled model $assetName.")
+                }
+            }
+            return outFile
+        }
+
+        /**
+         * Cleans stale staging files and incomplete/mismatched targets for
+         * every pending asset BEFORE measuring available space, then checks
+         * that the known pending bytes plus margin fit. Returns the required
+         * bytes (0 when no pending asset has a known size).
+         */
+        internal fun ensureBundledStorageReady(
+            outDir: File,
+            pendingExpected: List<Pair<String, Long?>>,
+            marginBytes: Long = FREE_SPACE_MARGIN_BYTES,
+            availableBytes: (File) -> Long
+        ): Long {
+            for ((assetName, expectedBytes) in pendingExpected) {
+                prepareBundledTargetForCopy(outDir, assetName, expectedBytes)
+            }
+            val required = bundledStorageRequiredBytes(pendingExpected.map { it.second }, marginBytes)
+            if (required > 0L) {
+                val available = runCatching { availableBytes(outDir) }.getOrDefault(Long.MAX_VALUE)
+                if (available < required) {
+                    val needMb = (required / (1024.0 * 1024.0)).toLong()
+                    val haveMb = (available / (1024.0 * 1024.0)).toLong()
+                    throw BundledStoragePreparationException(
+                        "Not enough storage to prepare bundled models. Need about ${needMb} MB free, but only ${haveMb} MB available."
+                    )
+                }
+            }
+            return required
+        }
+
         private suspend fun ensureBundledModels(
             context: Context,
             onProgress: ((BundledCopyProgress) -> Unit)? = null
@@ -501,8 +624,9 @@ class LiteRtLmService(private val appContext: Context) {
                     val expected = bundledAssetLength(context, name)
                     val outFile = File(outDir, name)
                     if (!needsBundledCopy(outFile, expected)) {
-                        val staleTmp = File(outDir, "$name.tmp")
-                        if (staleTmp.exists()) runCatching { staleTmp.delete() }
+                        // Final file is already complete (or non-empty with unknown
+                        // expected size): drop any leftover staging file.
+                        cleanupStaleBundledTmp(outDir, name)
                         null
                     } else {
                         PendingAsset(name, expected)
@@ -510,45 +634,42 @@ class LiteRtLmService(private val appContext: Context) {
                 }
                 if (pending.isEmpty()) return
 
-                val knownRequired = pending.mapNotNull { it.expectedBytes }.sum()
-                if (knownRequired > 0L) {
-                    val available = runCatching { availableBytesFor(outDir) }.getOrDefault(Long.MAX_VALUE)
-                    val required = knownRequired + FREE_SPACE_MARGIN_BYTES
-                    if (available < required) {
-                        val needMb = (required / (1024.0 * 1024.0)).toLong()
-                        val haveMb = (available / (1024.0 * 1024.0)).toLong()
-                        throw java.io.IOException(
-                            "Not enough storage to prepare bundled models. Need about ${needMb} MB free, but only ${haveMb} MB available."
-                        )
-                    }
-                }
+                ensureBundledStorageReady(
+                    outDir = outDir,
+                    pendingExpected = pending.map { it.name to it.expectedBytes },
+                    availableBytes = { path -> availableBytesFor(path) }
+                )
+
+                val overallTotal = overallCopyTotal(pending.map { it.expectedBytes })
+                var completedBytes = 0L
 
                 pending.forEachIndexed { index, asset ->
                     currentCoroutineContext().ensureActive()
                     val bundledName = asset.name
                     val expectedBytes = asset.expectedBytes
-                    val outFile = File(outDir, bundledName)
-                    val tmp = File(outDir, "$bundledName.tmp")
-                    if (tmp.exists()) runCatching { tmp.delete() }
-                    if (outFile.exists() && needsBundledCopy(outFile, expectedBytes)) {
-                        runCatching { outFile.delete() }
+                    val outFile = prepareBundledTargetForCopy(outDir, bundledName, expectedBytes)
+                    val tmp = staleBundledTmpFile(outDir, bundledName)
+                    fun report(copied: Long, total: Long?) {
+                        safeReportProgress(
+                            onProgress,
+                            BundledCopyProgress(
+                                fileName = bundledName,
+                                fileIndex = index + 1,
+                                fileCount = pending.size,
+                                bytesCopied = copied,
+                                bytesTotal = total,
+                                overallBytesCopied = overallCopiedBytes(completedBytes, copied),
+                                overallBytesTotal = overallTotal
+                            )
+                        )
                     }
                     Log.i("FRIDAY", "MODEL: copying bundled $bundledName (${index + 1}/${pending.size})")
-                    safeReportProgress(
-                        onProgress,
-                        BundledCopyProgress(
-                            fileName = bundledName,
-                            fileIndex = index + 1,
-                            fileCount = pending.size,
-                            bytesCopied = 0L,
-                            bytesTotal = expectedBytes
-                        )
-                    )
+                    report(0L, expectedBytes)
                     try {
+                        var copied = 0L
                         context.assets.open("$BUNDLED_ASSET_DIR/$bundledName").use { input ->
                             FileOutputStream(tmp).use { output ->
                                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                                var copied = 0L
                                 var lastReported = 0L
                                 while (true) {
                                     currentCoroutineContext().ensureActive()
@@ -558,57 +679,31 @@ class LiteRtLmService(private val appContext: Context) {
                                     copied += read.toLong()
                                     if (shouldReportCopyProgress(copied, lastReported, read, buffer.size)) {
                                         lastReported = copied
-                                        safeReportProgress(
-                                            onProgress,
-                                            BundledCopyProgress(
-                                                fileName = bundledName,
-                                                fileIndex = index + 1,
-                                                fileCount = pending.size,
-                                                bytesCopied = copied,
-                                                bytesTotal = expectedBytes
-                                            )
-                                        )
+                                        report(copied, expectedBytes)
                                     }
                                 }
                                 output.flush()
                                 runCatching { output.fd.sync() }
-                                if (copied != lastReported) {
-                                    safeReportProgress(
-                                        onProgress,
-                                        BundledCopyProgress(
-                                            fileName = bundledName,
-                                            fileIndex = index + 1,
-                                            fileCount = pending.size,
-                                            bytesCopied = copied,
-                                            bytesTotal = expectedBytes ?: copied
-                                        )
-                                    )
-                                } else if (expectedBytes == null) {
-                                    // ensure final total is known-ish when asset length was unavailable
-                                    safeReportProgress(
-                                        onProgress,
-                                        BundledCopyProgress(
-                                            fileName = bundledName,
-                                            fileIndex = index + 1,
-                                            fileCount = pending.size,
-                                            bytesCopied = copied,
-                                            bytesTotal = copied
-                                        )
-                                    )
-                                }
+                                report(copied, expectedBytes ?: copied)
                             }
                         }
                         if (expectedBytes != null && tmp.length() != expectedBytes) {
-                            throw java.io.IOException("Bundled model copy incomplete for $bundledName: expected $expectedBytes bytes but copied ${tmp.length()} bytes")
+                            throw BundledModelPreparationException(
+                                "Bundled model copy incomplete for $bundledName: expected $expectedBytes bytes but copied ${tmp.length()} bytes"
+                            )
                         }
                         moveBundledFile(tmp, outFile)
+                        completedBytes += outFile.length().coerceAtLeast(0L)
                         Log.i("FRIDAY", "MODEL: bundled ready $bundledName")
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         runCatching { tmp.delete() }
                         throw e
+                    } catch (e: BundledModelPreparationException) {
+                        runCatching { tmp.delete() }
+                        throw e
                     } catch (e: Exception) {
                         runCatching { tmp.delete() }
-                        throw java.io.IOException(
+                        throw BundledModelPreparationException(
                             "Failed to prepare bundled model $bundledName (${safeFailureType(e)})."
                         )
                     }

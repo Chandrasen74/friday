@@ -31,8 +31,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,9 +41,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.widget.Toast
 import com.friday.assistant.agent.AgentBridge
 import com.friday.assistant.agent.AgentSettingsStore
@@ -63,8 +59,8 @@ import com.friday.assistant.ui.theme.TextTertiary
  * Agent setup sub-page: explains that F.R.I.D.A.Y. needs the Accessibility
  * permission to control apps on screen, shows whether the accessibility
  * service is currently connected, and offers a shortcut into the system
- * Accessibility settings. Status re-checks on every resume so returning
- * from the settings screen refreshes it.
+ * Accessibility settings. Status follows the live service binding, so it
+ * updates while this screen stays open as well.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,25 +73,9 @@ internal fun AgentSetupScreen(
     var agentEnabled by remember { mutableStateOf(agentStore.isEnabled()) }
     var confirmSensitive by remember { mutableStateOf(agentStore.confirmSensitiveActions()) }
     var showDisableConfirmDialog by remember { mutableStateOf(false) }
-    var serviceConnected by remember { mutableStateOf(false) }
-
-    // Initial load of service connection state.
-    LaunchedEffect(Unit) {
-        serviceConnected = AgentBridge.isServiceConnected()
-    }
-
-    // Re-check the service binding whenever the screen resumes, since the
-    // user may have toggled the permission in system settings.
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                serviceConnected = AgentBridge.isServiceConnected()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
+    // Observed live: connects/disconnects update this screen while it is open,
+    // including binds that finish after first composition on cold start.
+    val serviceConnected by AgentBridge.serviceConnected.collectAsStateWithLifecycle()
 
     Scaffold(
         containerColor = ObsidianVoid,

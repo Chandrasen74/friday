@@ -90,6 +90,304 @@ class LiteRtLmServiceTest {
     }
 
     @Test
+    fun bundledCopyProgress_defaultsOverallFieldsForExistingCallers() {
+        val progress = BundledCopyProgress("model.litertlm", 1, 2, 10L, 100L)
+        assertEquals(0L, progress.overallBytesCopied)
+        assertNull(progress.overallBytesTotal)
+        val withOverall = progress.copy(overallBytesCopied = 25L, overallBytesTotal = 300L)
+        assertEquals(25L, withOverall.overallBytesCopied)
+        assertEquals(300L, withOverall.overallBytesTotal)
+    }
+
+    @Test
+    fun overallCopyTotal_allKnown_sumsPendingExpectedBytes() {
+        assertEquals(300L, LiteRtLmService.overallCopyTotal(listOf(100L, 200L)))
+        assertEquals(0L, LiteRtLmService.overallCopyTotal(listOf(0L)))
+    }
+
+    @Test
+    fun overallCopyTotal_unknownOrEmpty_returnsNull() {
+        assertNull(LiteRtLmService.overallCopyTotal(emptyList()))
+        assertNull(LiteRtLmService.overallCopyTotal(listOf(100L, null)))
+        assertNull(LiteRtLmService.overallCopyTotal(listOf(100L, -1L)))
+    }
+
+    @Test
+    fun overallCopiedBytes_accumulatesCompletedAndCurrent() {
+        assertEquals(150L, LiteRtLmService.overallCopiedBytes(100L, 50L))
+        assertEquals(0L, LiteRtLmService.overallCopiedBytes(0L, 0L))
+        assertEquals(0L, LiteRtLmService.overallCopiedBytes(-5L, -5L))
+    }
+
+    @Test
+    fun overallProgressFraction_reusesCopyProgressFraction() {
+        val total = LiteRtLmService.overallCopyTotal(listOf(100L, 300L))
+        val copied = LiteRtLmService.overallCopiedBytes(100L, 100L)
+        assertEquals(0.5f, LiteRtLmService.copyProgressFraction(copied, total) ?: -1f, 0.0001f)
+        assertNull(
+            LiteRtLmService.copyProgressFraction(
+                100L,
+                LiteRtLmService.overallCopyTotal(listOf(100L, null))
+            )
+        )
+    }
+
+    @Test
+    fun bundledCopyErrorMessage_returnsSafePreparationMessage() {
+        val failure = BundledModelPreparationException(
+            "Not enough storage to prepare bundled models. Need about 10 MB free, but only 5 MB available."
+        )
+        assertEquals(failure.message, LiteRtLmService.bundledCopyErrorMessage(failure))
+    }
+
+    @Test
+    fun bundledCopyErrorMessage_unknownExceptionFallsBackToGeneric() {
+        val sentinel = "FRIDAY_RAW_EXCEPTION_SENTINEL"
+        val failure = LiteRtLmService.bundledCopyErrorMessage(IllegalStateException(sentinel))
+        assertEquals("Failed to prepare bundled models", failure)
+        assertFalse(failure.contains(sentinel))
+        assertEquals(
+            "Failed to prepare bundled models",
+            LiteRtLmService.bundledCopyErrorMessage(BundledModelPreparationException(" "))
+        )
+    }
+
+    @Test
+    fun bundledCopyStatusMessage_shortStatusForStorageAndGenericFallback() {
+        val storage = BundledStoragePreparationException(
+            "Not enough storage to prepare bundled models. Need about 10 MB free, but only 5 MB available."
+        )
+        assertEquals("Not enough storage for bundled models", LiteRtLmService.bundledCopyStatusMessage(storage))
+        val copyFailure = BundledModelPreparationException(
+            "Bundled model copy incomplete for model.litertlm: expected 10 bytes but copied 5 bytes"
+        )
+        assertEquals("Failed to prepare bundled models", LiteRtLmService.bundledCopyStatusMessage(copyFailure))
+        // The storage pill must not depend on message text: a non-storage
+        // failure whose text starts the same way stays generic.
+        val sameTextWrongType = BundledModelPreparationException(
+            "Not enough storage to prepare bundled models. Need about 10 MB free, but only 5 MB available."
+        )
+        assertEquals("Failed to prepare bundled models", LiteRtLmService.bundledCopyStatusMessage(sameTextWrongType))
+        assertEquals(
+            "Failed to prepare bundled models",
+            LiteRtLmService.bundledCopyStatusMessage(RuntimeException("raw secret"))
+        )
+    }
+
+    @Test
+    fun bundledStorageRequiredBytes_usesKnownPendingBytesPlusMargin() {
+        assertEquals(0L, LiteRtLmService.bundledStorageRequiredBytes(emptyList(), marginBytes = 100L))
+        // Unknown or zero sizes keep only the safety margin.
+        assertEquals(100L, LiteRtLmService.bundledStorageRequiredBytes(listOf(null, 0L), marginBytes = 100L))
+        assertEquals(600L, LiteRtLmService.bundledStorageRequiredBytes(listOf(200L, null, 300L), marginBytes = 100L))
+        assertEquals(
+            200L + 64L * 1024L * 1024L,
+            LiteRtLmService.bundledStorageRequiredBytes(listOf(100L, 100L))
+        )
+    }
+
+    @Test
+    fun ensureBundledStorageReady_cleansStaleFilesBeforeMeasuringSpace() {
+        val outDir = tempFolder.newFolder("models-storage-order")
+        val outFile = File(outDir, "model.litertlm").apply { writeBytes(ByteArray(50)) }
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm").apply {
+            writeBytes(ByteArray(10))
+        }
+        var measuredDir: File? = null
+        var filesSeenAtMeasure: Set<String> = emptySet()
+        var availableCalls = 0
+        val required = LiteRtLmService.ensureBundledStorageReady(
+            outDir = outDir,
+            pendingExpected = listOf("model.litertlm" to 100L),
+            marginBytes = 100L,
+            availableBytes = { dir ->
+                availableCalls++
+                measuredDir = dir
+                filesSeenAtMeasure = dir.list()?.toSet().orEmpty()
+                1000L
+            }
+        )
+        assertEquals(200L, required)
+        assertEquals(1, availableCalls)
+        assertEquals(outDir.absolutePath, measuredDir?.absolutePath)
+        assertFalse(filesSeenAtMeasure.contains("model.litertlm.tmp"))
+        assertFalse(filesSeenAtMeasure.contains("model.litertlm"))
+        assertFalse(tmp.exists())
+        assertFalse(outFile.exists())
+    }
+
+    @Test
+    fun ensureBundledStorageReady_insufficientSpaceThrowsSafeStorageMessage() {
+        val outDir = tempFolder.newFolder("models-storage-insufficient")
+        var thrown: BundledModelPreparationException? = null
+        try {
+            LiteRtLmService.ensureBundledStorageReady(
+                outDir = outDir,
+                pendingExpected = listOf("model.litertlm" to 10L * 1024L * 1024L),
+                marginBytes = 2L * 1024L * 1024L,
+                availableBytes = { 5L * 1024L * 1024L }
+            )
+        } catch (e: BundledModelPreparationException) {
+            thrown = e
+        }
+        assertNotNull(thrown)
+        assertEquals(
+            "Not enough storage to prepare bundled models. Need about 12 MB free, but only 5 MB available.",
+            thrown?.message
+        )
+    }
+
+    @Test
+    fun ensureBundledStorageReady_enoughSpaceDoesNotThrow() {
+        val outDir = tempFolder.newFolder("models-storage-ok")
+        val required = LiteRtLmService.ensureBundledStorageReady(
+            outDir = outDir,
+            pendingExpected = listOf("model.litertlm" to 100L),
+            marginBytes = 100L,
+            availableBytes = { 200L }
+        )
+        assertEquals(200L, required)
+    }
+
+    @Test
+    fun ensureBundledStorageReady_unknownSizeStillChecksMargin() {
+        val outDir = tempFolder.newFolder("models-storage-unknown")
+        var spaceChecks = 0
+        val required = LiteRtLmService.ensureBundledStorageReady(
+            outDir = outDir,
+            pendingExpected = listOf("model.litertlm" to null),
+            marginBytes = 100L,
+            availableBytes = {
+                spaceChecks++
+                100L
+            }
+        )
+        assertEquals(100L, required)
+        assertEquals(1, spaceChecks)
+    }
+
+    @Test
+    fun ensureBundledStorageReady_unknownSizeBelowMarginThrowsStorageFailure() {
+        val outDir = tempFolder.newFolder("models-storage-unknown-low")
+        val margin = 10L * 1024L * 1024L
+        var thrown: BundledModelPreparationException? = null
+        try {
+            LiteRtLmService.ensureBundledStorageReady(
+                outDir = outDir,
+                pendingExpected = listOf("model.litertlm" to null),
+                marginBytes = margin,
+                availableBytes = { 5L * 1024L * 1024L }
+            )
+        } catch (e: BundledModelPreparationException) {
+            thrown = e
+        }
+        assertNotNull(thrown)
+        assertTrue(thrown is BundledStoragePreparationException)
+        assertEquals(
+            "Not enough storage to prepare bundled models. Need about 10 MB free, but only 5 MB available.",
+            thrown?.message
+        )
+        assertEquals(
+            "Not enough storage for bundled models",
+            LiteRtLmService.bundledCopyStatusMessage(thrown ?: RuntimeException())
+        )
+    }
+
+    @Test
+    fun staleTmpCleanup_completeFinalFileDropsTmpAndKeepsModel() {
+        val outDir = tempFolder.newFolder("models-complete")
+        val outFile = File(outDir, "model.litertlm").apply { writeBytes(ByteArray(100)) }
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm").apply {
+            writeBytes(ByteArray(10))
+        }
+        assertFalse(LiteRtLmService.needsBundledCopy(outFile, 100L))
+        LiteRtLmService.cleanupStaleBundledTmp(outDir, "model.litertlm")
+        assertFalse(tmp.exists())
+        assertTrue(outFile.exists())
+        assertEquals(100L, outFile.length())
+    }
+
+    @Test
+    fun staleTmpCleanup_unknownExpectedSizeCompleteFileDropsTmp() {
+        val outDir = tempFolder.newFolder("models-unknown-complete")
+        val outFile = File(outDir, "model.litertlm").apply { writeBytes(ByteArray(50)) }
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm").apply {
+            writeBytes(ByteArray(5))
+        }
+        assertFalse(LiteRtLmService.needsBundledCopy(outFile, null))
+        LiteRtLmService.cleanupStaleBundledTmp(outDir, "model.litertlm")
+        assertFalse(tmp.exists())
+        assertTrue(outFile.exists())
+    }
+
+    @Test
+    fun prepareBundledTargetForCopy_sizeMismatch_removesStaleTmpAndIncompleteTarget() {
+        val outDir = tempFolder.newFolder("models-mismatch")
+        val outFile = File(outDir, "model.litertlm").apply { writeBytes(ByteArray(50)) }
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm").apply {
+            writeBytes(ByteArray(10))
+        }
+        val prepared = LiteRtLmService.prepareBundledTargetForCopy(outDir, "model.litertlm", 100L)
+        assertEquals(outFile.absolutePath, prepared.absolutePath)
+        assertFalse(tmp.exists())
+        assertFalse(outFile.exists())
+        assertTrue(LiteRtLmService.needsBundledCopy(prepared, 100L))
+    }
+
+    @Test
+    fun prepareBundledTargetForCopy_unknownExpected_removesEmptyTargetAndStaleTmp() {
+        val outDir = tempFolder.newFolder("models-empty")
+        val outFile = File(outDir, "model.litertlm").apply { writeBytes(ByteArray(0)) }
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm").apply {
+            writeBytes(ByteArray(10))
+        }
+        val prepared = LiteRtLmService.prepareBundledTargetForCopy(outDir, "model.litertlm", null)
+        assertFalse(tmp.exists())
+        assertFalse(outFile.exists())
+        assertEquals(outFile.absolutePath, prepared.absolutePath)
+    }
+
+    @Test
+    fun prepareBundledTargetForCopy_completeTarget_keepsTargetAndOnlyDropsTmp() {
+        val outDir = tempFolder.newFolder("models-ready")
+        val outFile = File(outDir, "model.litertlm").apply { writeBytes(ByteArray(100)) }
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm").apply {
+            writeBytes(ByteArray(10))
+        }
+        val prepared = LiteRtLmService.prepareBundledTargetForCopy(outDir, "model.litertlm", 100L)
+        assertFalse(tmp.exists())
+        assertTrue(outFile.exists())
+        assertEquals(100L, outFile.length())
+        assertEquals(outFile.absolutePath, prepared.absolutePath)
+    }
+
+    @Test
+    fun prepareBundledTargetForCopy_unknownExpected_keepsNonEmptyTargetAndDropsTmp() {
+        val outDir = tempFolder.newFolder("models-unknown-kept")
+        val outFile = File(outDir, "model.litertlm").apply { writeBytes(ByteArray(50)) }
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm").apply {
+            writeBytes(ByteArray(10))
+        }
+        val prepared = LiteRtLmService.prepareBundledTargetForCopy(outDir, "model.litertlm", null)
+        assertFalse(tmp.exists())
+        assertTrue(outFile.exists())
+        assertEquals(50L, outFile.length())
+        assertEquals(outFile.absolutePath, prepared.absolutePath)
+    }
+
+    @Test
+    fun prepareBundledTargetForCopy_missingTarget_removesStaleTmp() {
+        val outDir = tempFolder.newFolder("models-missing")
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm").apply {
+            writeBytes(ByteArray(10))
+        }
+        val prepared = LiteRtLmService.prepareBundledTargetForCopy(outDir, "model.litertlm", 100L)
+        assertFalse(tmp.exists())
+        assertFalse(prepared.exists())
+        assertTrue(LiteRtLmService.needsBundledCopy(prepared, 100L))
+    }
+
+    @Test
     fun nativeGenerationLifecycle_cancelBeforeTerminal_defersConversationClose() {
         var cancellationRequested = false
         var conversationClosed = false

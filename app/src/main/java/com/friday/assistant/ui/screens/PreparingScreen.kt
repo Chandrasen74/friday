@@ -90,7 +90,12 @@ fun PreparingScreen(progress: LiteRtLmService.BundledCopyProgress) {
     }
 
     val reducedMotion = rememberReducedMotion()
-    val fraction = LiteRtLmService.copyProgressFraction(progress.bytesCopied, progress.bytesTotal)
+    val fileFraction = LiteRtLmService.copyProgressFraction(progress.bytesCopied, progress.bytesTotal)
+    val overallFraction = LiteRtLmService.copyProgressFraction(progress.overallBytesCopied, progress.overallBytesTotal)
+    val hasOverall = progress.overallBytesTotal != null && progress.overallBytesTotal!! > 0L
+    // Prefer overall progress across all pending files when the overall total
+    // is known; otherwise use the current file's fraction (then indeterminate).
+    val fraction = if (hasOverall) overallFraction else fileFraction
     val percent = ((fraction ?: 0f).coerceIn(0f, 1f) * 100f).roundToInt()
 
     // Gentle orbital rotation (360 deg / 3600ms); frozen when reduced motion.
@@ -126,15 +131,26 @@ fun PreparingScreen(progress: LiteRtLmService.BundledCopyProgress) {
         ({ phase })
     }
 
+    val fileBytesText = LiteRtLmService.formatCopiedBytes(progress.bytesCopied, progress.bytesTotal)
+    val overallBytesText = LiteRtLmService.formatCopiedBytes(progress.overallBytesCopied, progress.overallBytesTotal)
     val detail = buildString {
         append("Model ${progress.fileIndex} of ${progress.fileCount}: ${progress.fileName}")
         append('\n')
-        append(LiteRtLmService.formatCopiedBytes(progress.bytesCopied, progress.bytesTotal))
+        append(fileBytesText)
     }
-    val progressDescription = if (fraction != null) {
-        "Copy progress $percent percent for ${progress.fileName}"
+    val progressDescription = if (hasOverall) {
+        if (fraction != null) {
+            "Copy progress $percent percent, overall $overallBytesText; " +
+                "model ${progress.fileIndex} of ${progress.fileCount}: ${progress.fileName}, $fileBytesText"
+        } else {
+            "Copying ${progress.fileName}, $fileBytesText; overall $overallBytesText"
+        }
     } else {
-        "Copying ${progress.fileName}, ${LiteRtLmService.formatCopiedBytes(progress.bytesCopied, null)}"
+        if (fileFraction != null) {
+            "Copy progress $percent percent for ${progress.fileName}"
+        } else {
+            "Copying ${progress.fileName}, ${LiteRtLmService.formatCopiedBytes(progress.bytesCopied, null)}"
+        }
     }
 
     Column(
@@ -215,7 +231,7 @@ fun PreparingScreen(progress: LiteRtLmService.BundledCopyProgress) {
                 color = TextPrimary
             )
             Text(
-                text = LiteRtLmService.formatCopiedBytes(progress.bytesCopied, progress.bytesTotal),
+                text = if (hasOverall) "Overall: $overallBytesText" else fileBytesText,
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )

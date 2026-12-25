@@ -14,7 +14,7 @@
 
 **Repository:** https://github.com/Chandrasen74/friday  
 **Discussions:** [github.com/Chandrasen74/friday/discussions](https://github.com/Chandrasen74/friday/discussions) for questions, ideas, show and tell, and general chat.  
-**Current source version:** v0.12.2 (versionCode 45, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
+**Current source version:** v0.13.0 (versionCode 46, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
 **Latest published release:** v0.12.2 (APK download below)
 
 ## Download
@@ -55,7 +55,7 @@ F.R.I.D.A.Y v0.12.2 on an Android 14 (API 34) emulator. The system status and na
 - **Incognito chat:** start a session that is not persisted on the device. Memory use and memory extraction are disabled for incognito sessions; Remote API mode still sends content to the configured remote provider.
 - **Chat templates:** use built-in prompts for summarizing, rewriting, explaining, extracting action items, drafting email, and reviewing code. Templates can be searched, applied to the composer, and custom templates can be created, edited, or deleted.
 - **Voice input:** microphone button composes prompts with on-device speech recognition, with a toast fallback when no speech service is available.
-- **Spoken replies (TTS):** optional "Speak replies" setting reads assistant responses aloud; each reply has a speaker toggle to play or stop it.
+- **Spoken replies (TTS):** optional "Speak replies" setting reads assistant responses aloud; each reply has a speaker toggle to play or stop it. Settings > Voice & speech controls speech rate, pitch, and preferred voice language.
 - **Sessions and storage:** local chat persistence (`filesDir`), create/select/delete sessions, rename sessions, clear current/all chats, and export/import chats as JSON.
 - **Model manager:** Qwen3-0.6B and Granite 4.0 350M (int8, fp16) are preloaded in the app for offline use; you can view model status/path, list/refresh available models, and load/unload/switch between them or load another local `.litertlm` by path.
 - **Diagnostics:** in-app card with device, OS, ABI, app version, inference mode, model, last model-load and generation times, session/message counts, and TTS status, plus one-tap copy.

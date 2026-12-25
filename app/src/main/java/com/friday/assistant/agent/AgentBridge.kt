@@ -1,6 +1,7 @@
 package com.friday.assistant.agent
 
 import com.friday.assistant.accessibility.FridayAccessibilityService
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Connects the agent's screen-reading and action-execution pieces
@@ -16,6 +17,14 @@ object AgentBridge {
 
     /** True while the accessibility service is bound and reporting itself. */
     fun isServiceConnected(): Boolean = FridayAccessibilityService.instance != null
+
+    /**
+     * Live binding state for UI screens to observe. Emits immediately with the
+     * current value and updates when the service connects, unbinds, or is
+     * destroyed, so status does not go stale while a screen stays open.
+     */
+    val serviceConnected: StateFlow<Boolean>
+        get() = FridayAccessibilityService.connected
 
     /**
      * Captures the current screen into a [ScreenSummary], or null when the

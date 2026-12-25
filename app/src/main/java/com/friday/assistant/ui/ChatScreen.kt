@@ -267,14 +267,15 @@ fun FridayApp(viewModel: ChatViewModel) {
     // Android Accessibility settings).
     val agentSettingsStore = remember { AgentSettingsStore(context) }
     var onboardingAcknowledged by remember { mutableStateOf(agentSettingsStore.onboardingAcknowledged()) }
-    var agentServiceConnected by remember { mutableStateOf(AgentBridge.isServiceConnected()) }
+    // Observed live so agent readiness follows service binds/unbinds while the
+    // screen stays open, not only the value read on first composition/resume.
+    val agentServiceConnected by AgentBridge.serviceConnected.collectAsStateWithLifecycle()
     var agentConfirmSensitive by remember { mutableStateOf(agentSettingsStore.confirmSensitiveActions()) }
     val onboardingLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(onboardingLifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 onboardingAcknowledged = agentSettingsStore.onboardingAcknowledged()
-                agentServiceConnected = AgentBridge.isServiceConnected()
                 agentConfirmSensitive = agentSettingsStore.confirmSensitiveActions()
             }
         }
@@ -532,6 +533,10 @@ fun FridayApp(viewModel: ChatViewModel) {
                     onApiProviderSelect = viewModel::selectApiProvider,
                     onApiThinkingChange = viewModel::onApiThinkingChange,
                     onSpeakRepliesChange = viewModel::onSpeakRepliesChange,
+                    onTtsSpeechRateChange = viewModel::onTtsSpeechRateChange,
+                    onTtsPitchChange = viewModel::onTtsPitchChange,
+                    onTtsLanguageChange = viewModel::onTtsLanguageChange,
+                    onPreviewTtsVoice = viewModel::previewTtsVoice,
                     onTestApi = viewModel::testApiEndpoint,
                     onRefreshModels = viewModel::refreshAvailableModels,
                     onBackPersona = { viewModel.openPersonaMemory(false) },
