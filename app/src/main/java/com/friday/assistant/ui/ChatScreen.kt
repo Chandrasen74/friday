@@ -192,6 +192,7 @@ import com.friday.assistant.data.InferenceMode
 import com.friday.assistant.data.IncognitoPolicy
 import com.friday.assistant.data.MemoryItem
 import com.friday.assistant.data.ModelStatus
+import com.friday.assistant.intents.QuickIntentParser
 import com.friday.assistant.ui.theme.FridayDisplayFont
 import com.friday.assistant.ui.screens.PreparingScreen
 import com.friday.assistant.ui.screens.SettingsScreen
@@ -462,8 +463,10 @@ fun FridayApp(viewModel: ChatViewModel) {
                                 onNew = { viewModel.newSession() },
                                 onInputChange = viewModel::onInputChange,
                                 onSend = {
-                                    val isAgentRequest = state.agentModeEnabled || AgentCommand.isCommand(state.input) || state.input.trim().startsWith("/browser ")
-                                    if (state.remoteApiKeyRequired && !isAgentRequest) {
+                                    val trimmedInput = state.input.trim()
+                                    val isAgentRequest = state.agentModeEnabled || AgentCommand.isCommand(trimmedInput) || trimmedInput.startsWith("/browser ")
+                                    val isQuickIntent = !isAgentRequest && state.editingMessageId == null && QuickIntentParser.parse(trimmedInput) != null
+                                    if (state.remoteApiKeyRequired && !isAgentRequest && !isQuickIntent) {
                                         Toast.makeText(
                                             context,
                                             "Add an API key for ${state.selectedApiProvider.displayName} in Settings before sending.",
@@ -2286,8 +2289,10 @@ private fun ChatScreen(
                         reducedMotion = reducedMotion,
                         onSubmit = {
                             onInputChange(prompt)
-                            val isAgentRequest = state.agentModeEnabled || prompt.startsWith("/agent ") || prompt.startsWith("/browser ")
-                            if (state.inferenceMode == InferenceMode.REMOTE_API && state.remoteApiKeyRequired && !isAgentRequest) {
+                            val trimmedPrompt = prompt.trim()
+                            val isAgentRequest = state.agentModeEnabled || trimmedPrompt.startsWith("/agent ") || trimmedPrompt.startsWith("/browser ")
+                            val isQuickIntent = !isAgentRequest && state.editingMessageId == null && QuickIntentParser.parse(trimmedPrompt) != null
+                            if (state.inferenceMode == InferenceMode.REMOTE_API && state.remoteApiKeyRequired && !isAgentRequest && !isQuickIntent) {
                                 Toast.makeText(context, "Add an API key for ${state.selectedApiProvider.displayName} in Settings before sending.", Toast.LENGTH_LONG).show()
                             } else {
                                 onSend()
