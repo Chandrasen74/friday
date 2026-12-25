@@ -15,16 +15,17 @@
 **Repository:** https://github.com/Chandrasen74/friday  
 **Discussions:** [github.com/Chandrasen74/friday/discussions](https://github.com/Chandrasen74/friday/discussions) for questions, ideas, show and tell, and general chat.  
 **Current source version:** v0.13.0 (versionCode 46, `com.friday.assistant`, minSdk 26, target/compile SDK 35)<br>
-**Latest published release:** v0.12.2 (APK download below)
+**Latest published release:** v0.13.0 (no APK asset attached yet)
 
 ## Download
 
 <p align="left">
+  <a href="https://github.com/Chandrasen74/friday/releases/tag/v0.13.0"><img src="https://img.shields.io/badge/release-v0.13.0-181717?logo=github&logoColor=white" alt="v0.13.0 release" /></a>
   <a href="https://github.com/Chandrasen74/friday/releases/download/v0.12.2/app-release.apk"><img src="https://img.shields.io/badge/download-v0.12.2%20APK%20(~57%20MB)-3DDC84?logo=android&logoColor=white" alt="Download v0.12.2 APK" /></a>
   <a href="https://github.com/Chandrasen74/friday/releases"><img src="https://img.shields.io/badge/all%20releases-GitHub-181717?logo=github&logoColor=white" alt="All releases" /></a>
 </p>
 
-The published v0.12.2 release APK (~57 MB) is built without bundled models (.litertlm files are excluded from git). For local inference, place .litertlm model files in app/src/main/assets/models/ (see docs/MODELS.md) or build locally with models present for a full APK.
+The v0.13.0 release does not include an APK asset. The last published APK is v0.12.2 (~57 MB, model-less; .litertlm files are excluded from git). For local inference, place .litertlm model files in app/src/main/assets/models/ (see docs/MODELS.md) or build locally with models present for a full APK.
 
 ## Description
 
@@ -36,15 +37,15 @@ F.R.I.D.A.Y is an on-device-first personal assistant for Android inspired by Ton
 
 ## Screenshots
 
-F.R.I.D.A.Y v0.12.2 on an Android 14 (API 34) emulator. The system status and navigation bars are cropped out, and the images are shown at 270 px wide. Sample conversations and replies use synthetic test content.
+F.R.I.D.A.Y on an Android 14 (API 34) emulator. The system status and navigation bars are cropped out, and the images are shown at 270 px wide. Sample conversations and replies use synthetic test content.
 
 | Chat | Navigation drawer | Conversation search |
 | --- | --- | --- |
 | <img src="screenshots/chat-v0.12.2.png" width="270" alt="F.R.I.D.A.Y chat with a synthetic assistant reply" /> | <img src="screenshots/drawer-v0.12.2.png" width="270" alt="F.R.I.D.A.Y navigation drawer with incognito, search, templates, and settings" /> | <img src="screenshots/conversation-search-v0.12.2.png" width="270" alt="F.R.I.D.A.Y conversation search results" /> |
 
-| Chat templates | Settings | Storage and diagnostics |
+| Chat templates | Settings | Voice and speech (v0.13.0) |
 | --- | --- | --- |
-| <img src="screenshots/chat-templates-v0.12.2.png" width="270" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.12.2.png" width="270" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-storage-v0.12.2.png" width="270" alt="F.R.I.D.A.Y voice, memory, storage, and diagnostics settings" /> |
+| <img src="screenshots/chat-templates-v0.12.2.png" width="270" alt="F.R.I.D.A.Y chat templates dialog" /> | <img src="screenshots/settings-v0.12.2.png" width="270" alt="F.R.I.D.A.Y inference and model settings" /> | <img src="screenshots/settings-voice-v0.13.0.png" width="270" alt="F.R.I.D.A.Y voice and speech settings with rate, pitch, language, and preview controls" /> |
 
 ## Features
 
