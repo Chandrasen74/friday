@@ -151,6 +151,7 @@ internal fun SettingsScreen(
     onTestApi: () -> Unit,
     onRefreshModels: () -> Unit,
     onOpenVoiceMode: () -> Unit,
+    onOpenStartupSetup: () -> Unit,
     onBackPersona: () -> Unit,
     onBackChats: () -> Unit,
     onBackAgent: () -> Unit,
@@ -255,6 +256,7 @@ internal fun SettingsScreen(
                     onWakeWordChange = onWakeWordChange,
                     onTestApi = onTestApi,
                     onOpenVoiceMode = onOpenVoiceMode,
+                    onOpenStartupSetup = onOpenStartupSetup,
                     onRefreshModels = onRefreshModels
                 )
                 SettingsPage.PERSONA_MEMORY -> PersonaMemoryScreen(
@@ -315,6 +317,7 @@ private fun SettingsMainPage(
     onWakeWordChange: (Boolean) -> Unit,
     onTestApi: () -> Unit,
     onOpenVoiceMode: () -> Unit,
+    onOpenStartupSetup: () -> Unit,
     onRefreshModels: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -678,6 +681,16 @@ private fun SettingsMainPage(
                         ActionButton(text = "Open voice mode", primary = false, enabled = true, onClick = onOpenVoiceMode)
                     }
                 }
+            }
+
+            // ---- PERMISSIONS ----
+            item { SettingsSectionHeader("PERMISSIONS") }
+            item {
+                SettingsChevronRow(
+                    title = "Permissions & wake word setup",
+                    subtitle = "Microphone, notifications, battery guidance, and the Hey FRIDAY wake word.",
+                    onClick = onOpenStartupSetup
+                )
             }
 
             // ---- MEMORY & PERSONA ----
