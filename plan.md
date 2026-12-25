@@ -13,16 +13,17 @@ Ideas compared against the feature set described in `easy-developer1/jarvis-phon
 - `ChatViewModel` exposes `bundledCopyProgress` during startup and clears it when copy completes or fails.
 - UI shows a dedicated "Preparing F.R.I.D.A.Y" screen with per-file progress while bundled models are being copied (first launch only).
 
-**Follow-ups:**
-- Pre-check free storage before copy and show a clear error if insufficient (~1.1 GB needed in app storage).
-- Consider showing overall progress across all pending files in addition to per-file progress.
-- Verify behavior when the app is backgrounded/killed mid-copy (tmp files are cleaned; copy resumes for incomplete files on next launch).
+**Follow-ups (implemented/verified):**
+- Free-storage pre-check with clear error (done): runs after cleaning stale staging files; safe `BundledModelPreparationException` messages surface in `modelStatus.lastError` (Settings, fallback reply); `BundledStoragePreparationException` drives the short storage status pill; unknown asset sizes still require the safety margin; ordering and message unit tests added.
+- Overall progress across pending files (done): `BundledCopyProgress` reports overall bytes; `PreparingScreen` shows overall fraction/readout when the overall total is known, otherwise per-file progress; unit tests added.
+- Backgrounded/killed mid-copy resume (verified): stale `.tmp` cleanup, incomplete/size-mismatched target removal; interrupted files restart from the beginning on next launch (not byte-resumed). Cancellation also deletes the active `.tmp` in the copy loop (not covered by unit tests); pure cleanup helpers are covered by unit tests.
 
-## 2. TTS controls (rate, pitch, voice/language)
+## 2. TTS controls (rate, pitch, voice/language) (implemented)
 
-- Add Settings controls for speech rate, pitch, and preferred voice/language (e.g. prefer en-IN/en-US like jarvis-phone, but user-selectable).
-- Persist preferences and apply in `TtsService`.
-- Keep per-message speaker play/stop behavior.
+- Settings > Voice & speech has speech rate (0.5x to 2.0x) and pitch (0.5 to 2.0) sliders in 0.1 steps, plus a voice language picker (device default, English India/US/UK, Hindi, Spanish, French, German).
+- Preferences persist in `friday_tts_prefs` (`TtsPreferencesStore`), load at startup, and apply in `TtsService` via `applyPreferences`; an unavailable language falls back to the device language, then US English.
+- Per-message speaker play/stop behavior is unchanged and uses the same settings.
+- Verified on the `friday-test-api34` emulator: slider and language taps update the labels, save to `friday_tts_prefs`, apply to the engine (`TTS: prefs updated`), Preview voice speaks, and values persist across a cold restart (`TTS: ready`).
 
 ## 3. Quick intents and deterministic shortcuts
 

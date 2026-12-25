@@ -50,6 +50,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -89,6 +91,8 @@ import com.friday.assistant.data.ApiProviderId
 import com.friday.assistant.data.ApiThinkingSupport
 import com.friday.assistant.data.InferenceMode
 import com.friday.assistant.data.ModelStatus
+import com.friday.assistant.speech.TtsLanguages
+import com.friday.assistant.speech.TtsPreferences
 import com.friday.assistant.ui.ChatUiState
 import com.friday.assistant.ui.DiagnosticsInfo
 import com.friday.assistant.ui.components.ObsidianSurface
@@ -139,6 +143,10 @@ internal fun SettingsScreen(
     onApiProviderSelect: (ApiProviderId) -> Unit,
     onApiThinkingChange: (Boolean) -> Unit,
     onSpeakRepliesChange: (Boolean) -> Unit,
+    onTtsSpeechRateChange: (Float) -> Unit,
+    onTtsPitchChange: (Float) -> Unit,
+    onTtsLanguageChange: (String) -> Unit,
+    onPreviewTtsVoice: () -> Unit,
     onTestApi: () -> Unit,
     onRefreshModels: () -> Unit,
     onBackPersona: () -> Unit,
@@ -238,6 +246,10 @@ internal fun SettingsScreen(
                     onApiProviderSelect = onApiProviderSelect,
                     onApiThinkingChange = onApiThinkingChange,
                     onSpeakRepliesChange = onSpeakRepliesChange,
+                    onTtsSpeechRateChange = onTtsSpeechRateChange,
+                    onTtsPitchChange = onTtsPitchChange,
+                    onTtsLanguageChange = onTtsLanguageChange,
+                    onPreviewTtsVoice = onPreviewTtsVoice,
                     onTestApi = onTestApi,
                     onRefreshModels = onRefreshModels
                 )
@@ -292,6 +304,10 @@ private fun SettingsMainPage(
     onApiProviderSelect: (ApiProviderId) -> Unit,
     onApiThinkingChange: (Boolean) -> Unit,
     onSpeakRepliesChange: (Boolean) -> Unit,
+    onTtsSpeechRateChange: (Float) -> Unit,
+    onTtsPitchChange: (Float) -> Unit,
+    onTtsLanguageChange: (String) -> Unit,
+    onPreviewTtsVoice: () -> Unit,
     onTestApi: () -> Unit,
     onRefreshModels: () -> Unit
 ) {
@@ -613,6 +629,15 @@ private fun SettingsMainPage(
                     }
                 }
             }
+            item {
+                TtsControlsCard(
+                    preferences = state.ttsPreferences,
+                    onSpeechRateChange = onTtsSpeechRateChange,
+                    onPitchChange = onTtsPitchChange,
+                    onLanguageChange = onTtsLanguageChange,
+                    onPreviewVoice = onPreviewTtsVoice
+                )
+            }
 
             // ---- MEMORY & PERSONA ----
             item { SettingsSectionHeader("MEMORY & PERSONA") }
@@ -784,6 +809,145 @@ private fun SettingsChevronRow(
                 tint = StarkCyanPrimary,
                 modifier = Modifier.padding(end = 4.dp)
             )
+        }
+    }
+}
+
+/**
+ * TTS controls: speech rate, pitch, and preferred voice language. These
+ * apply to automatic reply speech and the per-message speaker button.
+ */
+@Composable
+private fun TtsControlsCard(
+    preferences: TtsPreferences,
+    onSpeechRateChange: (Float) -> Unit,
+    onPitchChange: (Float) -> Unit,
+    onLanguageChange: (String) -> Unit,
+    onPreviewVoice: () -> Unit
+) {
+    val sliderColors = SliderDefaults.colors(
+        thumbColor = StarkCyanPrimary,
+        activeTrackColor = StarkCyanPrimary,
+        inactiveTrackColor = SpecularHighlightSubtle,
+        activeTickColor = ObsidianVoid,
+        inactiveTickColor = TextTertiary
+    )
+    ObsidianSurface(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    "Voice output",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                ActionButton(
+                    text = "Preview voice",
+                    primary = false,
+                    enabled = true,
+                    onClick = onPreviewVoice
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "Tune how spoken replies sound. Changes apply to the next spoken reply.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Speech rate", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                Text(
+                    TtsPreferences.formatSpeechRate(preferences.speechRate),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = StarkCyanPrimary
+                )
+            }
+            Slider(
+                value = preferences.speechRate,
+                onValueChange = onSpeechRateChange,
+                valueRange = TtsPreferences.MIN_SPEECH_RATE..TtsPreferences.MAX_SPEECH_RATE,
+                steps = 14,
+                colors = sliderColors,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = "Speech rate" }
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Pitch", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                Text(
+                    TtsPreferences.formatPitch(preferences.pitch),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = StarkCyanPrimary
+                )
+            }
+            Slider(
+                value = preferences.pitch,
+                onValueChange = onPitchChange,
+                valueRange = TtsPreferences.MIN_PITCH..TtsPreferences.MAX_PITCH,
+                steps = 14,
+                colors = sliderColors,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = "Pitch" }
+            )
+            Spacer(Modifier.height(8.dp))
+            Text("Voice language", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "Preferred language for the device text-to-speech engine. Falls back to the device language when a voice is not installed.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(6.dp))
+            TtsLanguages.options.forEach { option ->
+                val selected = option.tag == preferences.languageTag
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .selectable(
+                            selected = selected,
+                            role = Role.RadioButton,
+                            onClick = { onLanguageChange(option.tag) }
+                        )
+                        .padding(horizontal = 4.dp, vertical = 10.dp)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = "Voice language ${option.displayName}"
+                            role = Role.RadioButton
+                            this.selected = selected
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        option.displayName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (selected) TextPrimary else TextSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = null,
+                            tint = StarkCyanPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }

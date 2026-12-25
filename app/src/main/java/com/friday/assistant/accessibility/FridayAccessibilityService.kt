@@ -1,13 +1,16 @@
 package com.friday.assistant.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Stub accessibility service for the Mika-inspired agent foundation (Stage 1).
+ * Accessibility service for the agent foundation.
  *
- * Declared in the manifest but does nothing yet. Screen-reading and gesture
- * capabilities will be wired in a later stage.
+ * Screen-reading and gesture capabilities are provided through [instance];
+ * [connected] exposes the same binding state as an observable flow so UI
+ * screens can follow connect/disconnect changes while they are open.
  */
 class FridayAccessibilityService : AccessibilityService() {
 
@@ -21,24 +24,40 @@ class FridayAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
+        setInstance(this)
+        Log.i("FRIDAY", "A11Y: service connected")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
-        instance = null
+        // Only clear the shared state if this instance still owns it; a
+        // newer instance may already have replaced it.
+        if (instance === this) setInstance(null)
+        Log.i("FRIDAY", "A11Y: service unbound")
         return super.onUnbind(intent)
     }
 
     // Consumers of [instance] must be null-tolerant: the system can destroy this
     // service at any time, so [instance] may be null even right after it was set.
     override fun onDestroy() {
-        instance = null
+        if (instance === this) setInstance(null)
+        Log.i("FRIDAY", "A11Y: service destroyed")
         super.onDestroy()
     }
 
     companion object {
+        private val connectionState = AccessibilityConnectionState()
+
+        /** Live binding state for UI observation. */
+        val connected: StateFlow<Boolean> = connectionState.connected
+
         @Volatile
         var instance: FridayAccessibilityService? = null
             private set
+
+        // Keeps the instance reference and the observable state in one place.
+        private fun setInstance(service: FridayAccessibilityService?) {
+            instance = service
+            connectionState.update(service != null)
+        }
     }
 }
