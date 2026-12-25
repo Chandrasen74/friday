@@ -29,5 +29,5 @@ object WakeWordPolicy {
 
     const val BASE_RESTART_DELAY_MS = 900L
     private const val MAX_BACKOFF_SHIFT = 5
-    private const val MAX_RESTART_DELAY_MS = 30_000L
+    private const val MAX_RESTART_DELAY_MS = 28_800L
 }

@@ -11,11 +11,13 @@ class WakeWordBackoffTest {
         assertEquals(1800L, WakeWordPolicy.retryDelayMs(1))
         assertEquals(3600L, WakeWordPolicy.retryDelayMs(2))
         assertEquals(7200L, WakeWordPolicy.retryDelayMs(3))
+        assertEquals(14400L, WakeWordPolicy.retryDelayMs(4))
     }
 
     @Test
     fun backoffIsCappedForLongErrorRuns() {
         assertEquals(28800L, WakeWordPolicy.retryDelayMs(5))
+        assertEquals(28800L, WakeWordPolicy.retryDelayMs(6))
         assertEquals(28800L, WakeWordPolicy.retryDelayMs(50))
     }
 
