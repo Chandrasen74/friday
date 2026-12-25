@@ -12,8 +12,11 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 
 class LiteRtLmServiceTest {
 
@@ -618,5 +621,115 @@ class LiteRtLmServiceTest {
         assertFalse(tmp.exists())
         assertTrue(target.exists())
         assertEquals(4, target.length())
+    }
+
+    @Test
+    fun copyPendingBundledAssets_reportsProgressAcrossFiles() {
+        val outDir = tempFolder.newFolder("models-copy-progress")
+        val progress = mutableListOf<BundledCopyProgress>()
+        LiteRtLmService.copyPendingBundledAssets(
+            outDir = outDir,
+            pending = listOf("alpha.litertlm" to 4L, "beta.litertlm" to 6L),
+            openSource = { name ->
+                ByteArrayInputStream(if (name == "alpha.litertlm") byteArrayOf(1, 2, 3, 4) else byteArrayOf(5, 6, 7, 8, 9, 10))
+            },
+            onProgress = progress::add
+        )
+
+        // Both files exist and are complete.
+        assertTrue(File(outDir, "alpha.litertlm").exists())
+        assertTrue(File(outDir, "beta.litertlm").exists())
+        assertEquals(4L, File(outDir, "alpha.litertlm").length())
+        assertEquals(6L, File(outDir, "beta.litertlm").length())
+
+        // File indices / counts are right.
+        progress.forEach { p ->
+            assertEquals(2, p.fileCount)
+            assert(p.fileIndex in 1..2)
+        }
+        assertEquals(1, progress.first { it.fileName == "alpha.litertlm" }.fileIndex)
+        assertEquals(2, progress.first { it.fileName == "beta.litertlm" }.fileIndex)
+
+        // Overall bytes copied is monotonic and ends at 100%.
+        val overall = progress.map { it.overallBytesCopied }
+        assertEquals(overall, overall.sorted())
+        val last = progress.last()
+        assertEquals(10L, last.overallBytesTotal)
+        assertEquals(10L, last.overallBytesCopied)
+        assertEquals(2, last.fileIndex)
+    }
+
+    @Test
+    fun copyPendingBundledAssets_cancellationDeletesTmpAndRethrows() {
+        val outDir = tempFolder.newFolder("models-copy-cancel")
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm")
+        var thrown: CancellationException? = null
+        try {
+            LiteRtLmService.copyPendingBundledAssets(
+                outDir = outDir,
+                pending = listOf("model.litertlm" to 100L),
+                openSource = { cancellingStream() }
+            )
+        } catch (e: CancellationException) {
+            thrown = e
+        }
+        assertNotNull(thrown)
+        assertFalse(tmp.exists())
+        assertFalse(File(outDir, "model.litertlm").exists())
+    }
+
+    @Test
+    fun copyPendingBundledAssets_ioFailureDeletesTmpAndWraps() {
+        val outDir = tempFolder.newFolder("models-copy-iofail")
+        val tmp = LiteRtLmService.staleBundledTmpFile(outDir, "model.litertlm")
+        var thrown: BundledModelPreparationException? = null
+        try {
+            LiteRtLmService.copyPendingBundledAssets(
+                outDir = outDir,
+                pending = listOf("model.litertlm" to 100L),
+                openSource = { failingStream() }
+            )
+        } catch (e: BundledModelPreparationException) {
+            thrown = e
+        }
+        assertNotNull(thrown)
+        assertTrue(thrown!!.message.orEmpty().contains("model.litertlm"))
+        assertFalse(tmp.exists())
+        assertFalse(File(outDir, "model.litertlm").exists())
+    }
+
+    @Test
+    fun copyPendingBundledAssets_unknownSizeCopiesAndReportsBytesCopied() {
+        val outDir = tempFolder.newFolder("models-copy-unknown")
+        val content = byteArrayOf(1, 2, 3, 4, 5)
+        val progress = mutableListOf<BundledCopyProgress>()
+        LiteRtLmService.copyPendingBundledAssets(
+            outDir = outDir,
+            pending = listOf("model.litertlm" to null),
+            openSource = { ByteArrayInputStream(content) },
+            onProgress = progress::add
+        )
+
+        val outFile = File(outDir, "model.litertlm")
+        assertTrue(outFile.exists())
+        assertEquals(content.toList(), outFile.readBytes().toList())
+
+        // Last progress event reports the copied bytes as the total (unknown size).
+        val reported = progress.lastOrNull()
+        assertNotNull(reported)
+        assertEquals(5L, reported!!.bytesCopied)
+        assertEquals(5L, reported!!.bytesTotal)
+        assertEquals(1, reported!!.fileIndex)
+        assertEquals(1, reported!!.fileCount)
+    }
+
+    private fun cancellingStream(): InputStream = object : InputStream() {
+        override fun read(buffer: ByteArray): Int = throw CancellationException("cancelled")
+        override fun read(): Int = throw CancellationException("cancelled")
+    }
+
+    private fun failingStream(): InputStream = object : InputStream() {
+        override fun read(buffer: ByteArray): Int = throw IOException("disk error")
+        override fun read(): Int = throw IOException("disk error")
     }
 }

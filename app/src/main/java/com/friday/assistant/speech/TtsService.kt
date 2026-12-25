@@ -24,8 +24,10 @@ class TtsService(
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
     private val ready = AtomicBoolean(false)
+    private val initFailed = AtomicBoolean(false)
     private val pendingQueue = ArrayDeque<String>()
     @Volatile private var preferences: TtsPreferences = initialPreferences.sanitized()
+    @Volatile private var currentUtteranceId: String? = null
 
     /** Called with true when speech starts and false when it finishes, errors, or is stopped. */
     var onSpeakingChanged: ((Boolean) -> Unit)? = null
@@ -34,23 +36,34 @@ class TtsService(
         tts = TextToSpeech(appContext) { status ->
             if (status != TextToSpeech.SUCCESS) {
                 Log.w("FRIDAY", "TTS: init failed (status=$status)")
+                initFailed.set(true)
                 return@TextToSpeech
             }
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
+                    if (utteranceId != currentUtteranceId) return
                     Log.i("FRIDAY", "TTS: utterance started")
                     onSpeakingChanged?.invoke(true)
                 }
 
                 override fun onDone(utteranceId: String?) {
+                    if (utteranceId != currentUtteranceId) return
                     Log.i("FRIDAY", "TTS: utterance done")
                     onSpeakingChanged?.invoke(false)
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
+                    if (utteranceId != currentUtteranceId) return
                     Log.w("FRIDAY", "TTS: utterance error")
                     onSpeakingChanged?.invoke(false)
+                }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    if (utteranceId != currentUtteranceId) return
+                    Log.i("FRIDAY", "TTS: utterance stopped (interrupted=$interrupted)")
+                    onSpeakingChanged?.invoke(false)
+                    currentUtteranceId = null
                 }
             })
             if (applyVoiceSettings()) {
@@ -59,11 +72,15 @@ class TtsService(
                 drainPending()
             } else {
                 Log.w("FRIDAY", "TTS: no usable voice data installed, staying silent")
+                initFailed.set(true)
             }
         }
     }
 
     fun isReady(): Boolean = ready.get()
+
+    /** True when initialization failed and no utterance can ever be spoken. */
+    fun isUnavailable(): Boolean = initFailed.get()
 
     fun isSpeaking(): Boolean = ready.get() && runCatching { tts?.isSpeaking() }.getOrNull() == true
 
@@ -93,6 +110,10 @@ class TtsService(
     fun speak(text: String) {
         val clean = text.trim()
         if (clean.isBlank()) return
+        if (initFailed.get()) {
+            Log.w("FRIDAY", "TTS: speak ignored, engine unavailable")
+            return
+        }
         if (!ready.get()) {
             synchronized(pendingQueue) {
                 if (pendingQueue.size < 4) pendingQueue.addLast(clean.take(500))
@@ -105,15 +126,25 @@ class TtsService(
 
     fun stop() {
         synchronized(pendingQueue) { pendingQueue.clear() }
+        val hadUtterance = currentUtteranceId != null
+        currentUtteranceId = null
         if (!ready.get()) return
         runCatching { tts?.stop() }
+        if (hadUtterance) {
+            onSpeakingChanged?.invoke(false)
+        }
     }
 
     fun shutdown() {
         synchronized(pendingQueue) { pendingQueue.clear() }
+        val hadUtterance = currentUtteranceId != null
+        currentUtteranceId = null
         runCatching { tts?.shutdown() }
         tts = null
         ready.set(false)
+        if (hadUtterance) {
+            onSpeakingChanged?.invoke(false)
+        }
         Log.i("FRIDAY", "TTS: shutdown")
     }
 
@@ -128,8 +159,10 @@ class TtsService(
 
     private fun speakNow(text: String) {
         val engine = tts ?: return
+        val utteranceId = "friday-${System.currentTimeMillis()}"
+        currentUtteranceId = utteranceId
         val result = runCatching {
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "friday-${System.currentTimeMillis()}")
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         }
         Log.i("FRIDAY", "TTS: speak ${text.length} chars queued=${result.isSuccess}")
     }
