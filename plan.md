@@ -46,10 +46,11 @@ Ideas compared against the feature set described in `easy-developer1/jarvis-phon
 - Known limits (documented for the user): continuous recognition is battery-heavy and depends on the device speech recognizer; TTS playback can be picked up by the microphone, so use headphones or turn off Speak replies for reliable wake detection. A dedicated low-power wake-word engine (e.g. Porcupine/custom TFLite) remains the longer-term follow-up.
 - Unit tests cover the phrase matcher and policy helpers; service/recognizer behavior and permission flows are verified on the emulator.
 
-## 6. Dedicated voice mode UI
+## 6. Dedicated voice mode UI (implemented)
 
-- Focused listening/speaking screen with animated orb/state indicator (idle, listening, thinking, speaking).
-- Complements existing mic input and TTS reply toggles.
+- Focused listening/speaking screen (`VoiceModeScreen`) with an animated pulsing orb and state indicator: idle, listening, thinking, speaking. State rules live in pure `voice.VoiceModePolicy` (listening, then generating/thinking, then speaking, else idle).
+- Entry: Settings > Voice & speech "Open voice mode" card. The screen shows a tap-to-speak orb and button (reuses the existing system speech input; spoken words go into the chat composer, nothing is auto-sent), an error-free preview of the latest assistant reply, a Stop speaking button while TTS plays, and Back to chat / system back handling.
+- Complements the existing mic button and TTS reply toggles; no new permissions, services, or storage. Unit tests cover state precedence, labels, and hints; the screen itself is verified on the emulator.
 
 ## 7. Reminders
 

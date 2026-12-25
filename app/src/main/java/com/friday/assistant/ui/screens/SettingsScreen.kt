@@ -150,6 +150,7 @@ internal fun SettingsScreen(
     onWakeWordChange: (Boolean) -> Unit,
     onTestApi: () -> Unit,
     onRefreshModels: () -> Unit,
+    onOpenVoiceMode: () -> Unit,
     onBackPersona: () -> Unit,
     onBackChats: () -> Unit,
     onBackAgent: () -> Unit,
@@ -253,6 +254,7 @@ internal fun SettingsScreen(
                     onPreviewTtsVoice = onPreviewTtsVoice,
                     onWakeWordChange = onWakeWordChange,
                     onTestApi = onTestApi,
+                    onOpenVoiceMode = onOpenVoiceMode,
                     onRefreshModels = onRefreshModels
                 )
                 SettingsPage.PERSONA_MEMORY -> PersonaMemoryScreen(
@@ -312,6 +314,7 @@ private fun SettingsMainPage(
     onPreviewTtsVoice: () -> Unit,
     onWakeWordChange: (Boolean) -> Unit,
     onTestApi: () -> Unit,
+    onOpenVoiceMode: () -> Unit,
     onRefreshModels: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -660,6 +663,21 @@ private fun SettingsMainPage(
                     onLanguageChange = onTtsLanguageChange,
                     onPreviewVoice = onPreviewTtsVoice
                 )
+            }
+            item {
+                ObsidianSurface(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text("Voice mode", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Focused listening and speaking screen with an animated state orb (idle, listening, thinking, speaking).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        ActionButton(text = "Open voice mode", primary = false, enabled = true, onClick = onOpenVoiceMode)
+                    }
+                }
             }
 
             // ---- MEMORY & PERSONA ----
