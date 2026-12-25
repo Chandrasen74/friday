@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Only the latest published release receives security fixes. The current supported release is v0.12.2. If you find a problem in an older release, please upgrade to the latest release first and report against that version if it still reproduces.
+Only the latest published release receives security fixes. The current supported release is v0.16.3. If you find a problem in an older release, please upgrade to the latest release first and report against that version if it still reproduces.
 
 ## Reporting a vulnerability
 
