@@ -75,6 +75,8 @@ import com.friday.assistant.intents.QuickIntentReplies
 import com.friday.assistant.speech.TtsPreferences
 import com.friday.assistant.speech.TtsPreferencesStore
 import com.friday.assistant.speech.TtsService
+import com.friday.assistant.wake.WakeWordController
+import com.friday.assistant.wake.WakeWordSettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -162,6 +164,7 @@ data class ChatUiState(
     val personaMemoryOpen: Boolean = false,
     val agentModeEnabled: Boolean = false,
     val agentSetupOpen: Boolean = false,
+    val wakeWordEnabled: Boolean = false,
     val agentTaskState: AgentUiState? = null,
     val agentConfirmation: AgentConfirmationRequest? = null,
     val inferenceMode: InferenceMode = InferenceMode.LOCAL,
@@ -249,6 +252,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val initialTtsPreferences = ttsPreferencesStore.load()
     private val tts = TtsService(application.applicationContext, initialTtsPreferences)
     private val agentSettingsStore = AgentSettingsStore(application.applicationContext)
+    private val wakeWordStore = WakeWordSettingsStore(application.applicationContext)
     private var generationJob: Job? = null
     private val localModelLoadGate = LocalModelLoadGate()
     private var localModelLoadJob: Job? = null
@@ -328,7 +332,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             speakReplies = savedSpeakReplies,
             ttsPreferences = savedTtsPreferences,
             chatTemplates = ChatTemplateDefaults.builtIns + customTemplates,
-            agentModeEnabled = agentSettingsStore.isEnabled()
+            agentModeEnabled = agentSettingsStore.isEnabled(),
+            wakeWordEnabled = wakeWordStore.isEnabled()
         )
         pushDiagnostics()
         if (loadedChat.requiresPersistence) {
@@ -586,6 +591,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.isGenerating) return
         agentSettingsStore.setEnabled(enabled)
         _uiState.update { it.copy(agentModeEnabled = enabled) }
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        wakeWordStore.setEnabled(enabled)
+        _uiState.update { it.copy(wakeWordEnabled = enabled) }
+        WakeWordController.apply(getApplication<Application>().applicationContext, enabled)
+        Log.i("FRIDAY", "WAKE: enabled=$enabled")
     }
 
     // Supersedes any pending local load: cancels its job and invalidates its

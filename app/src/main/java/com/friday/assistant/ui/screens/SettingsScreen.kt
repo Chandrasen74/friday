@@ -147,6 +147,7 @@ internal fun SettingsScreen(
     onTtsPitchChange: (Float) -> Unit,
     onTtsLanguageChange: (String) -> Unit,
     onPreviewTtsVoice: () -> Unit,
+    onWakeWordChange: (Boolean) -> Unit,
     onTestApi: () -> Unit,
     onRefreshModels: () -> Unit,
     onBackPersona: () -> Unit,
@@ -250,6 +251,7 @@ internal fun SettingsScreen(
                     onTtsPitchChange = onTtsPitchChange,
                     onTtsLanguageChange = onTtsLanguageChange,
                     onPreviewTtsVoice = onPreviewTtsVoice,
+                    onWakeWordChange = onWakeWordChange,
                     onTestApi = onTestApi,
                     onRefreshModels = onRefreshModels
                 )
@@ -308,6 +310,7 @@ private fun SettingsMainPage(
     onTtsPitchChange: (Float) -> Unit,
     onTtsLanguageChange: (String) -> Unit,
     onPreviewTtsVoice: () -> Unit,
+    onWakeWordChange: (Boolean) -> Unit,
     onTestApi: () -> Unit,
     onRefreshModels: () -> Unit
 ) {
@@ -608,6 +611,25 @@ private fun SettingsMainPage(
 
             // ---- VOICE & SPEECH ----
             item { SettingsSectionHeader("VOICE & SPEECH") }
+            item {
+                ObsidianSurface(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            "Hey FRIDAY wake word",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Hands-free listening with an ongoing notification and microphone indicator. Continuous listening uses more battery; set FRIDAY to Unrestricted battery for reliability.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Switch(checked = state.wakeWordEnabled, onCheckedChange = onWakeWordChange)
+                    }
+                }
+            }
             item {
                 ObsidianSurface(modifier = Modifier.fillMaxWidth()) {
                     Row(
