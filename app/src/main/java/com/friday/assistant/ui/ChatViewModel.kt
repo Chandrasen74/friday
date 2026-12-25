@@ -336,6 +336,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             agentModeEnabled = agentSettingsStore.isEnabled(),
             wakeWordEnabled = wakeWordStore.isEnabled()
         )
+        WakeWordController.apply(getApplication<Application>().applicationContext, wakeWordStore.isEnabled())
         pushDiagnostics()
         if (loadedChat.requiresPersistence) {
             persistChats()
@@ -1108,6 +1109,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun setSpeakingMessage(messageId: String?) {
         speakingMessageId = messageId
         _uiState.update { it.copy(speakingMessageId = messageId) }
+        // Pause the wake listener while TTS talks and resume when it stops,
+        // so FRIDAY's own voice cannot trigger the wake phrase.
+        if (wakeWordStore.isEnabled()) {
+            WakeWordController.apply(getApplication<Application>().applicationContext, messageId == null)
+        }
     }
 
     private fun buildDiagnostics(): DiagnosticsInfo {
@@ -2434,6 +2440,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 input = "",
                 editingMessageId = null,
+                metrics = GenerationMetrics(),
                 sessions = state.sessions.map { s ->
                     if (s.id == sessionId) {
                         val title = if (s.messages.count { it.role == ChatRole.USER } == 0)

@@ -23,6 +23,7 @@ class WakeWordService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
+    private var consecutiveErrors = 0
 
     private val restartRunnable = Runnable {
         if (listening) startRecognition()
@@ -41,6 +42,7 @@ class WakeWordService : Service() {
         }
 
         override fun onResults(results: Bundle?) {
+            consecutiveErrors = 0
             checkTranscripts(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
             scheduleRestart(RESTART_DELAY_MS)
         }
@@ -53,7 +55,12 @@ class WakeWordService : Service() {
                     stopSelf()
                 }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> scheduleRestart(BUSY_RESTART_DELAY_MS)
-                else -> scheduleRestart(RESTART_DELAY_MS)
+                else -> {
+                    consecutiveErrors++
+                    val delay = WakeWordPolicy.retryDelayMs(consecutiveErrors)
+                    Log.i("FRIDAY", "WAKE: retry in ${delay}ms after error $error")
+                    scheduleRestart(delay)
+                }
             }
         }
     }

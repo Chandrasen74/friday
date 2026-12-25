@@ -321,6 +321,7 @@ fun FridayApp(
     var speechListening by remember { mutableStateOf(false) }
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         speechListening = false
+        if (state.voiceModeOpen) viewModel.openVoiceMode(false)
         if (result.resultCode == android.app.Activity.RESULT_OK) {
             val spoken = result.data
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
@@ -587,6 +588,7 @@ fun FridayApp(
                     onPreviewTtsVoice = viewModel::previewTtsVoice,
                     onWakeWordChange = viewModel::setWakeWordEnabled,
                     onOpenVoiceMode = { viewModel.openVoiceMode(true) },
+                    onOpenStartupSetup = { startupSetupDone = false },
                     onTestApi = viewModel::testApiEndpoint,
                     onRefreshModels = viewModel::refreshAvailableModels,
                     onBackPersona = { viewModel.openPersonaMemory(false) },
@@ -2356,7 +2358,7 @@ private fun ChatScreen(
                         onSubmit = {
                             onInputChange(prompt)
                             val trimmedPrompt = prompt.trim()
-                            val isAgentRequest = state.agentModeEnabled || trimmedPrompt.startsWith("/agent ") || trimmedPrompt.startsWith("/browser ")
+                            val isAgentRequest = state.agentModeEnabled || AgentCommand.isCommand(trimmedPrompt) || trimmedPrompt.startsWith("/browser ")
                             val isQuickIntent = !isAgentRequest && state.editingMessageId == null && QuickIntentParser.parse(trimmedPrompt) != null
                             if (state.inferenceMode == InferenceMode.REMOTE_API && state.remoteApiKeyRequired && !isAgentRequest && !isQuickIntent) {
                                 Toast.makeText(context, "Add an API key for ${state.selectedApiProvider.displayName} in Settings before sending.", Toast.LENGTH_LONG).show()
