@@ -184,6 +184,7 @@ data class ChatUiState(
     val speakReplies: Boolean = false,
     val ttsPreferences: TtsPreferences = TtsPreferences(),
     val speakingMessageId: String? = null,
+    val voiceModeOpen: Boolean = false,
     val ttsMessage: String? = null,
     val diagnostics: DiagnosticsInfo = DiagnosticsInfo(),
     val bundledCopyProgress: LiteRtLmService.BundledCopyProgress? = null,
@@ -591,6 +592,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.isGenerating) return
         agentSettingsStore.setEnabled(enabled)
         _uiState.update { it.copy(agentModeEnabled = enabled) }
+    }
+
+    fun openVoiceMode(open: Boolean) {
+        _uiState.update { it.copy(voiceModeOpen = open) }
+    }
+
+    fun stopSpeaking() {
+        tts.stop()
+        setSpeakingMessage(null)
     }
 
     fun setWakeWordEnabled(enabled: Boolean) {

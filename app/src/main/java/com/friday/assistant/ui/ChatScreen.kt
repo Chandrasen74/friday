@@ -196,6 +196,7 @@ import com.friday.assistant.intents.QuickIntentParser
 import com.friday.assistant.setup.StartupSetupStore
 import com.friday.assistant.ui.theme.FridayDisplayFont
 import com.friday.assistant.ui.screens.PreparingScreen
+import com.friday.assistant.ui.screens.VoiceModeScreen
 import com.friday.assistant.ui.screens.StartupSetupScreen
 import com.friday.assistant.ui.screens.SettingsScreen
 import com.friday.assistant.ui.screens.ActionButton
@@ -244,6 +245,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 private sealed interface AppDestination {
     data object Preparing : AppDestination
     data object StartupSetup : AppDestination
+    data object VoiceMode : AppDestination
     data object Chat : AppDestination
     data object Settings : AppDestination
 }
@@ -262,6 +264,7 @@ fun FridayApp(
     val destination = when {
         state.bundledCopyProgress != null -> AppDestination.Preparing
         !startupSetupDone -> AppDestination.StartupSetup
+        state.voiceModeOpen -> AppDestination.VoiceMode
         state.settingsOpen -> AppDestination.Settings
         else -> AppDestination.Chat
     }
@@ -314,7 +317,9 @@ fun FridayApp(
         startupSetupDone &&
         AgentOnboardingPolicy.shouldPrompt(onboardingAcknowledged, agentReadiness)
 
+    var speechListening by remember { mutableStateOf(false) }
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        speechListening = false
         if (result.resultCode == android.app.Activity.RESULT_OK) {
             val spoken = result.data
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
@@ -332,8 +337,10 @@ fun FridayApp(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to F.R.I.D.A.Y")
             }
+            speechListening = true
             speechLauncher.launch(intent)
         } catch (e: ActivityNotFoundException) {
+            speechListening = false
             Toast.makeText(context, "Speech recognition not available on this device", Toast.LENGTH_SHORT).show()
         }
     }
@@ -546,6 +553,15 @@ fun FridayApp(
                     }
                 }
             }
+            AppDestination.VoiceMode -> {
+                VoiceModeScreen(
+                    state = state,
+                    listening = speechListening,
+                    onStartListening = { launchSpeechInput() },
+                    onStopSpeaking = { viewModel.stopSpeaking() },
+                    onClose = { viewModel.openVoiceMode(false) }
+                )
+            }
             AppDestination.Settings -> {
                 SettingsScreen(
                     state = state,
@@ -569,6 +585,7 @@ fun FridayApp(
                     onTtsLanguageChange = viewModel::onTtsLanguageChange,
                     onPreviewTtsVoice = viewModel::previewTtsVoice,
                     onWakeWordChange = viewModel::setWakeWordEnabled,
+                    onOpenVoiceMode = { viewModel.openVoiceMode(true) },
                     onTestApi = viewModel::testApiEndpoint,
                     onRefreshModels = viewModel::refreshAvailableModels,
                     onBackPersona = { viewModel.openPersonaMemory(false) },
